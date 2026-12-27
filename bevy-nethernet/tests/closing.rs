@@ -91,6 +91,9 @@ macro_rules! closing_tests {
                     matches!(client.next_event(), Some($client_event::Disconnected))
                 }));
                 assert_eq!(client.recv().as_deref(), Some(LAST_WORDS));
+                assert!(!client.is_connected() && client.remote_addr().is_none());
+                client.disconnect();
+                assert!(client.next_event().is_none());
                 assert!(!server.is_closing());
                 assert!(server.recv().is_none() && server.next_event().is_none());
             }

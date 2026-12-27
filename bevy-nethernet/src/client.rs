@@ -326,6 +326,9 @@ impl NetherClient {
                 ConnectionEvent::Failed => {
                     self.connecting_deadline = None;
                     self.connected = false;
+                    self.ready = false;
+                    self.remote_addr = None;
+                    self.rtt = None;
                     self.events.push_back(NetherClientEvent::Disconnected);
                 }
             }
