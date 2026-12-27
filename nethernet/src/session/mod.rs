@@ -40,7 +40,8 @@ pub enum Channel {
 pub enum SessionEvent {
     /// Both data channels are open.
     Ready,
-    /// ICE or SCTP failed, or the session did not become ready in time; emitted once.
+    /// ICE or SCTP failed, the peer closed the session, or it did not become ready in time;
+    /// emitted once.
     Failed,
 }
 
@@ -116,6 +117,7 @@ pub struct Session {
     output: VecDeque<SessionOutput>,
     establish_within: Duration,
     establish_started: Option<Instant>,
+    closed: bool,
 }
 
 pub use dtls::DtlsLayer;
@@ -169,6 +171,7 @@ impl Session {
             output: VecDeque::new(),
             establish_within: DEFAULT_ESTABLISH_DEADLINE,
             establish_started: None,
+            closed: false,
         };
 
         Ok((session, local_description))
@@ -216,6 +219,33 @@ impl Session {
             .filter_map(|channel| self.channels.stream_id(channel))
             .filter_map(|id| assoc.stream(id).ok()?.buffered_amount().ok())
             .sum()
+    }
+
+    /// Ends the session and tells the peer, whose session then fails at once instead of when it
+    /// times out. The last packets come out of `poll`, after which the session can be dropped;
+    /// sends fail from here on and any other input is ignored.
+    ///
+    /// What the peer has not acknowledged may be lost, so wait for [`Session::buffered_amount`] to
+    /// reach 0 first if it matters. Messages and events not polled yet are dropped.
+    pub fn close(&mut self, now: Instant) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.output
+            .retain(|output| matches!(output, SessionOutput::Send(..)));
+
+        let (Some(sctp), Some(dtls)) = (&mut self.sctp, &mut self.dtls) else {
+            return;
+        };
+        sctp.abort();
+        while let Some(packet) = sctp.poll_transmit(now) {
+            let _ = dtls.write(&packet, now);
+        }
+        dtls.close(now);
+        while let Some((data, to)) = dtls.poll_transmit() {
+            self.output.push_back(SessionOutput::Send(data, to));
+        }
     }
 
     fn set_remote_description(
@@ -340,10 +370,14 @@ impl Session {
     }
 
     fn handle_dtls_event(&mut self, event: EndpointEvent, now: Instant) {
-        if let EndpointEvent::ApplicationData(data) = event
-            && let Some(sctp) = &mut self.sctp
-        {
-            sctp.handle_read(&data, now);
+        match event {
+            EndpointEvent::ApplicationData(data) => {
+                if let Some(sctp) = &mut self.sctp {
+                    sctp.handle_read(&data, now);
+                }
+            }
+            EndpointEvent::PeerClosed => self.fail(),
+            _ => {}
         }
     }
 
@@ -461,6 +495,7 @@ impl Session {
                     _ => {}
                 }
             }
+            failed |= sctp.is_closed();
 
             drain_dcep_and_data(sctp, &mut self.channels, &mut self.output, now)?;
 
@@ -510,6 +545,14 @@ impl Sans for Session {
     type Error = ProtocolError;
 
     fn handle(&mut self, msg: SessionInput) -> Result<(), ProtocolError> {
+        if self.closed {
+            return match msg {
+                SessionInput::Send(..) => {
+                    Err(ProtocolError::Other("session is closed".to_string()))
+                }
+                _ => Ok(()),
+            };
+        }
         match msg {
             SessionInput::Packet(data, from, now) => self.handle_packet(&data, from, now),
             SessionInput::RemoteDescription(remote, candidates, now) => {

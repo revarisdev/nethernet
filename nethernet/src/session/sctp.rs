@@ -88,6 +88,21 @@ impl SctpLayer {
         self.association.as_mut().map(|(_, assoc)| assoc)
     }
 
+    /// Whether an association existed and has ended, even if it had no stream to report as lost.
+    pub fn is_closed(&self) -> bool {
+        self.association.as_ref().is_some_and(|(_, assoc)| {
+            // A server's association also counts as closed until its handshake completes.
+            assoc.is_closed() && (assoc.side().is_client() || !assoc.is_handshaking())
+        })
+    }
+
+    /// Queues an ABORT, discarding everything not transmitted yet.
+    pub fn abort(&mut self) {
+        if let Some(assoc) = self.association_mut() {
+            let _ = assoc.abort();
+        }
+    }
+
     pub fn rtt(&self) -> Option<Duration> {
         self.association.as_ref().map(|(_, assoc)| assoc.rtt())
     }

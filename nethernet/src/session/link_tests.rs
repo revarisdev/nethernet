@@ -27,7 +27,8 @@ impl Side {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Stun,
-    Dtls,
+    Handshake,
+    Alert,
     /// The sender's n-th encrypted record, which carries one SCTP packet each; counted from 1.
     Record(usize),
 }
@@ -114,7 +115,14 @@ impl Link {
         self.wake(from);
     }
 
+    fn close(&mut self, side: Side) {
+        let now = self.now;
+        self.peer(side).session.close(now);
+        self.collect(side);
+    }
+
     fn wake(&mut self, side: Side) {
+        self.peer(side).wake = None;
         let input = SessionInput::Timeout(self.now);
         self.peer(side).session.handle(input).unwrap();
         self.collect(side);
@@ -132,7 +140,8 @@ impl Link {
                             peer.records += 1;
                             Kind::Record(peer.records)
                         }
-                        _ => Kind::Dtls,
+                        21 => Kind::Alert,
+                        _ => Kind::Handshake,
                     };
                     let late = match (self.script)(side, kind) {
                         Fate::Deliver => Duration::ZERO,
@@ -341,4 +350,123 @@ fn buffered_amount_includes_what_the_congestion_window_holds_back() {
     assert!(steps > 4);
     let received = &link.peer(Side::Offerer).messages;
     assert_eq!(received, &[(Channel::Reliable, vec![7; 1_000_000])]);
+}
+
+#[test]
+fn either_goodbye_alone_ends_the_peer_at_once() {
+    for closer in [Side::Offerer, Side::Answerer] {
+        for lost in ["nothing", "the abort", "the alert"] {
+            let mut link = Link::connected();
+            link.run_for(Duration::from_secs(1));
+            link.script = Box::new(move |_, kind| match (kind, lost) {
+                (Kind::Record(_), "the abort") | (Kind::Alert, "the alert") => Fate::Drop,
+                _ => Fate::Deliver,
+            });
+            let closed_at = link.now;
+            link.close(closer);
+            link.run_for(Duration::from_secs(60));
+
+            let peer = link.peer(closer.other());
+            assert_eq!(
+                peer.failed,
+                [closed_at + ONE_WAY],
+                "{closer:?}, lost {lost}"
+            );
+            assert!(link.peer(closer).failed.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_closed_session_says_goodbye_once_and_then_nothing() {
+    let mut link = Link::connected();
+    link.run_for(Duration::from_secs(1));
+    let now = link.now;
+    let session = &mut link.peer(Side::Answerer).session;
+    let data = Bytes::from_static(b"unsent");
+    session.close(now);
+    let goodbye: Vec<_> = std::iter::from_fn(|| session.poll()).collect();
+    assert!(matches!(
+        goodbye[..],
+        [SessionOutput::Send(..), SessionOutput::Send(..)]
+    ));
+
+    session.close(now);
+    let send = SessionInput::Send(Channel::Reliable, data, now);
+    assert!(session.handle(send).is_err());
+    let later = now + Duration::from_secs(60);
+    session.handle(SessionInput::Timeout(later)).unwrap();
+    assert!(session.poll().is_none());
+    assert_eq!(session.buffered_amount(), 0);
+}
+
+#[test]
+fn closing_after_the_buffer_has_drained_loses_nothing() {
+    let mut link = Link::connected();
+    let mut packets = 0;
+    link.script = Box::new(move |_, kind| {
+        packets += usize::from(matches!(kind, Kind::Record(_)));
+        if packets % 5 == 4 {
+            Fate::Drop
+        } else {
+            Fate::Deliver
+        }
+    });
+    link.send(Side::Answerer, Channel::Reliable, &[1; 50_000]);
+    link.send(Side::Answerer, Channel::Reliable, b"bye");
+    while link.peer(Side::Answerer).session.buffered_amount() > 0 {
+        link.run_for(Duration::from_millis(50));
+    }
+    link.close(Side::Answerer);
+    link.run_for(Duration::from_secs(1));
+    let offerer = link.peer(Side::Offerer);
+    assert_eq!(offerer.messages.len(), 2);
+    assert_eq!(offerer.messages[1], (Channel::Reliable, b"bye".to_vec()));
+}
+
+#[test]
+fn closing_at_any_point_of_the_join_is_harmless() {
+    for closer in [Side::Offerer, Side::Answerer] {
+        for after in (0..1500).step_by(40) {
+            let mut link = Link::new(|_, _| Fate::Deliver);
+            link.run_for(Duration::from_millis(after));
+            link.close(closer);
+            assert!(link.peer(closer).session.poll().is_none());
+            link.run_for(Duration::from_secs(60));
+            assert!(link.peer(closer).failed.is_empty());
+            assert_eq!(
+                link.peer(closer.other()).failed.len(),
+                1,
+                "{closer:?} {after}"
+            );
+        }
+    }
+}
+
+/// The abort finds an association without a single stream, of which rtc-sctp reports nothing.
+#[test]
+fn an_abort_before_any_channel_is_open_ends_the_peer() {
+    let mut link = Link::new(|from, kind| match (from, kind) {
+        (Side::Offerer, Kind::Record(3) | Kind::Alert) => Fate::Drop,
+        _ => Fate::Deliver,
+    });
+    link.run_until(Duration::from_secs(5), |link| link.peers[0].ready.is_some());
+    let closed_at = link.now;
+    link.close(Side::Offerer);
+    link.run_for(Duration::from_secs(1));
+    assert_eq!(link.peer(Side::Answerer).failed, [closed_at + ONE_WAY]);
+}
+
+#[test]
+fn a_forged_close_notify_does_not_end_the_session() {
+    const PLAINTEXT: [u8; 15] = [21, 254, 253, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2, 1, 0];
+    let mut link = Link::connected();
+    for to in [Side::Offerer, Side::Answerer] {
+        link.in_flight.push((link.now, to, PLAINTEXT.to_vec()));
+    }
+    link.run_for(ONE_WAY);
+    link.send(Side::Offerer, Channel::Reliable, b"unharmed");
+    link.run_for(ONE_WAY);
+    assert_eq!(link.peer(Side::Answerer).messages.len(), 1);
+    assert!(link.peers.iter().all(|peer| peer.failed.is_empty()));
 }

@@ -190,6 +190,11 @@ impl Connection {
         self.session.buffered_amount()
     }
 
+    /// See [`Session::close`].
+    pub fn close(&mut self, now: Instant) {
+        self.session.close(now);
+    }
+
     pub fn connection_id(&self) -> u64 {
         self.connection_id
     }
@@ -401,6 +406,19 @@ mod tests {
         offerer
             .handle(ConnectionInput::Signal(unrelated, now))
             .unwrap();
+    }
+
+    #[test]
+    fn a_connection_closed_before_its_answer_refuses_sends() {
+        let now = Instant::now();
+        let (session, description) = Session::new(addr(40211), true, now).unwrap();
+        let (mut offerer, _) =
+            Connection::connect(session, description, 1, 7.to_string(), IceMode::Full);
+        offerer.close(now);
+        assert!(offerer.poll().is_none());
+        assert_eq!(offerer.buffered_amount(), 0);
+        let send = ConnectionInput::Send(Channel::Reliable, Bytes::from_static(b"late"), now);
+        assert!(offerer.handle(send).is_err());
     }
 
     fn signed_by(domain: &str, description: &mut Description) -> ServerIdentity {

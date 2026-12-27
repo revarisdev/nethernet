@@ -35,6 +35,7 @@ pub struct DtlsLayer {
     endpoint: Endpoint,
     remote_addr: SocketAddr,
     pending: VecDeque<Vec<u8>>,
+    established: bool,
 }
 
 impl DtlsLayer {
@@ -79,6 +80,7 @@ impl DtlsLayer {
             endpoint,
             remote_addr,
             pending: VecDeque::new(),
+            established: false,
         })
     }
 
@@ -87,12 +89,24 @@ impl DtlsLayer {
         data: &[u8],
         now: Instant,
     ) -> Result<Vec<EndpointEvent>, ProtocolError> {
-        let events = self
+        let mut events = self
             .endpoint
             .read(now, self.remote_addr, None, BytesMut::from(data))
             .map_err(|e| ProtocolError::Other(format!("{e}")))?;
+        self.established |= events
+            .iter()
+            .any(|event| matches!(event, EndpointEvent::HandshakeComplete));
+        if !self.established {
+            // Alerts are not authenticated before the handshake has completed.
+            events.retain(|event| !matches!(event, EndpointEvent::PeerClosed));
+        }
         self.flush_pending(now);
         Ok(events)
+    }
+
+    /// Queues a `close_notify` alert and drops the connection.
+    pub fn close(&mut self, now: Instant) {
+        let _ = self.endpoint.close(now);
     }
 
     pub fn write(&mut self, data: &[u8], now: Instant) -> Result<(), ProtocolError> {
