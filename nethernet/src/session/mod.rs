@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 const RELIABLE_STREAM_ID: StreamId = 1;
 const MAX_EARLY_PACKETS: usize = 8;
+const MAX_UNOPENED_STREAMS: usize = 8;
 const UNRELIABLE_STREAM_ID: StreamId = 3;
 const DEFAULT_ESTABLISH_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -73,6 +74,8 @@ struct RemoteInfo {
 struct Channels {
     reliable_stream_id: Option<StreamId>,
     unreliable_stream_id: Option<StreamId>,
+    /// Streams the peer uses whose DATA_CHANNEL_OPEN has not arrived yet.
+    unopened: Vec<StreamId>,
     reassembly: Framing,
     ready_emitted: bool,
     failed_emitted: bool,
@@ -557,9 +560,26 @@ fn drain_dcep_and_data(
         return Ok(());
     }
 
-    while let Some(mut stream) = assoc.accept_stream() {
-        if let Ok(Some(chunks)) = stream.read()
-            && let Ok(data) = chunks.to_payload(4096)
+    let mut waiting = std::mem::take(&mut channels.unopened);
+    while let Some(stream) = assoc.accept_stream() {
+        waiting.push(stream.stream_identifier());
+    }
+    for stream_id in waiting {
+        let Ok(mut stream) = assoc.stream(stream_id) else {
+            continue;
+        };
+        let first = match stream.read() {
+            Ok(Some(chunks)) => chunks,
+            Ok(None) => {
+                // Later data overtook the open, which ordered delivery still hands out first.
+                if channels.unopened.len() < MAX_UNOPENED_STREAMS {
+                    channels.unopened.push(stream_id);
+                }
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if let Ok(data) = first.to_payload(4096)
             && let Ok(DcepMessage::DataChannelOpen(open)) = dcep::decode(&data)
         {
             let channel = if open.label == dcep::RELIABLE_CHANNEL_LABEL.as_bytes() {
@@ -570,7 +590,6 @@ fn drain_dcep_and_data(
                 None
             };
             if let Some(channel) = channel {
-                let stream_id = stream.stream_identifier();
                 let ack = dcep::encode_ack()?;
                 stream
                     .write_with_ppi(now, &ack, dcep::PPI_DCEP)

@@ -94,6 +94,16 @@ impl Link {
         link
     }
 
+    /// A link that has lost nothing so far, with both sides ready.
+    fn connected() -> Self {
+        let mut link = Self::new(|_, _| Fate::Deliver);
+        link.run_until(Duration::from_secs(5), |link| {
+            link.peers.iter().all(|peer| peer.ready.is_some())
+        });
+        assert!(link.peers.iter().all(|peer| peer.ready.is_some()));
+        link
+    }
+
     fn peer(&mut self, side: Side) -> &mut Peer {
         &mut self.peers[side as usize]
     }
@@ -204,4 +214,72 @@ fn channels_opened_before_the_cookie_ack_arrives_still_become_ready() {
             ]
         );
     }
+}
+
+/// Both opens travel in the offerer's third record.
+#[test]
+fn data_that_overtakes_the_channel_open_is_delivered_after_it() {
+    let mut link = Link::new(|from, kind| match (from, kind) {
+        (Side::Offerer, Kind::Record(3)) => Fate::Drop,
+        _ => Fate::Deliver,
+    });
+    link.run_until(Duration::from_secs(5), |link| link.peers[0].ready.is_some());
+    link.send(Side::Offerer, Channel::Reliable, b"first");
+    link.send(Side::Offerer, Channel::Unreliable, b"unreliable");
+    link.send(Side::Offerer, Channel::Reliable, b"second");
+
+    link.run_for(ONE_WAY);
+    let answerer = &link.peer(Side::Answerer).session;
+    assert_eq!(answerer.channels.unopened, [1, 3]);
+
+    link.run_for(Duration::from_secs(3));
+    let answerer = link.peer(Side::Answerer);
+    assert!(answerer.ready.is_some());
+    assert!(answerer.session.channels.unopened.is_empty());
+    assert_eq!(
+        answerer.messages,
+        [
+            (Channel::Reliable, b"first".to_vec()),
+            (Channel::Reliable, b"second".to_vec()),
+            (Channel::Unreliable, b"unreliable".to_vec())
+        ]
+    );
+}
+
+fn write_on_stray_streams(link: &mut Link, streams: &[StreamId], data: &[u8]) {
+    let now = link.now;
+    let session = &mut link.peer(Side::Offerer).session;
+    let assoc = session.sctp.as_mut().unwrap().association_mut().unwrap();
+    for id in streams {
+        let _ = assoc.open_stream(*id, PayloadProtocolIdentifier::Binary);
+        let mut stream = assoc.stream(*id).unwrap();
+        stream.write(now, data).unwrap();
+    }
+    link.wake(Side::Offerer);
+}
+
+#[test]
+fn streams_that_never_open_a_channel_are_bounded_and_then_forgotten() {
+    let mut link = Link::connected();
+    link.run_for(Duration::from_secs(1));
+    let strays: Vec<StreamId> = (100..120).collect();
+
+    link.script = Box::new(|_, _| Fate::Drop);
+    write_on_stray_streams(&mut link, &strays, b"not an open");
+    link.script = Box::new(|_, _| Fate::Deliver);
+    write_on_stray_streams(&mut link, &strays, b"more");
+    link.run_for(ONE_WAY);
+    let answerer = &link.peer(Side::Answerer).session;
+    assert_eq!(answerer.channels.unopened, strays[..MAX_UNOPENED_STREAMS]);
+
+    link.run_for(Duration::from_secs(3));
+    let answerer = &link.peer(Side::Answerer).session;
+    assert!(answerer.channels.unopened.is_empty());
+
+    link.send(Side::Offerer, Channel::Reliable, b"still open");
+    link.run_for(ONE_WAY);
+    assert_eq!(
+        link.peer(Side::Answerer).messages,
+        [(Channel::Reliable, b"still open".to_vec())]
+    );
 }
