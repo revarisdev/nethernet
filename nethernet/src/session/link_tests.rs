@@ -493,3 +493,38 @@ fn a_message_is_retransmitted_until_it_arrives() {
     );
     assert_eq!(link.peer(Side::Answerer).session.buffered_amount(), 0);
 }
+
+#[test]
+fn an_outage_of_twelve_seconds_loses_neither_session_nor_messages() {
+    for outage in [6, 12] {
+        let mut link = Link::connected();
+        link.run_for(Duration::from_secs(1));
+        link.script = Box::new(|_, _| Fate::Drop);
+        for _ in 0..outage {
+            link.send(Side::Offerer, Channel::Reliable, b"from the offerer");
+            link.send(Side::Answerer, Channel::Reliable, b"from the answerer");
+            link.run_for(Duration::from_secs(1));
+        }
+        link.script = Box::new(|_, _| Fate::Deliver);
+        link.run_for(Duration::from_secs(outage));
+
+        for peer in &link.peers {
+            assert!(peer.failed.is_empty(), "outage of {outage} s");
+            assert_eq!(peer.messages.len() as u64, outage);
+        }
+    }
+}
+
+#[test]
+fn a_peer_that_vanishes_fails_the_session_once() {
+    let mut link = Link::connected();
+    link.run_for(Duration::from_secs(1));
+    let vanished_at = link.now;
+    link.script = Box::new(|_, _| Fate::Drop);
+    link.run_for(Duration::from_secs(120));
+    for peer in &link.peers {
+        assert_eq!(peer.failed.len(), 1);
+        let after = peer.failed[0] - vanished_at;
+        assert!((13..=17).contains(&after.as_secs()), "after {after:?}");
+    }
+}

@@ -11,7 +11,10 @@ use rtc::sansio::Protocol;
 use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How long the agent stays `Disconnected`, which starts after 5 seconds of silence.
+const FAILED_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct IceLayer {
     agent: Agent,
@@ -32,6 +35,7 @@ impl IceLayer {
             is_controlling,
             candidate_types: vec![CandidateType::Host],
             network_types: vec![NetworkType::Udp4, NetworkType::Udp6],
+            failed_timeout: Some(FAILED_TIMEOUT),
             ..Default::default()
         };
 

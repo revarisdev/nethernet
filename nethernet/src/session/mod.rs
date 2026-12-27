@@ -41,7 +41,7 @@ pub enum SessionEvent {
     /// Both data channels are open.
     Ready,
     /// ICE or SCTP failed, the peer closed the session, or it did not become ready in time;
-    /// emitted once.
+    /// emitted once. ICE fails when the peer has been silent for 15 seconds.
     Failed,
 }
 
@@ -465,13 +465,12 @@ impl Session {
         while let Some((data, to)) = self.ice.poll_write() {
             self.output.push_back(SessionOutput::Send(data, to));
         }
+        // `Disconnected` is a pause: ICE keeps checking and reports `Failed` if it never ends.
         while let Some(event) = self.ice.poll_event() {
             if let rtc::ice::agent::Event::ConnectionStateChange(state) = event
                 && matches!(
                     state,
-                    IceConnectionState::Failed
-                        | IceConnectionState::Disconnected
-                        | IceConnectionState::Closed
+                    IceConnectionState::Failed | IceConnectionState::Closed
                 )
             {
                 self.fail();
