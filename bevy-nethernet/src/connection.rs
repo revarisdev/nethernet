@@ -25,6 +25,15 @@ pub(crate) enum ConnectionEvent {
     Failed,
 }
 
+/// Addresses besides the selected one that a session may receive from.
+const MAX_VERIFIED_ADDRS: usize = 8;
+
+/// Sessions that may share one address, as each of them has to look at every packet from there.
+const MAX_SESSIONS_PER_ADDR: usize = 4;
+
+/// The STUN message type of a binding request.
+const BINDING_REQUEST: [u8; 2] = [0x00, 0x01];
+
 /// Tells a session from an earlier one of the same id that is still closing.
 type EntryKey = u64;
 
@@ -221,8 +230,14 @@ where
                 if let Some(entry) = self.entries.get_mut(&key) {
                     let input =
                         ConnectionInput::Packet(self.buf[..len].into(), from, Instant::now());
-                    if let Err(e) = entry.connection.get().handle(input) {
-                        tracing::debug!("packet handling error: {e}");
+                    match entry.connection.get().handle(input) {
+                        // ICE fails a request that lacks the session's credentials. Of other STUN
+                        // messages it accepts some without having checked them.
+                        Ok(()) if self.buf[..len].starts_with(&BINDING_REQUEST) => {
+                            self.router.verified(from, &key);
+                        }
+                        Ok(()) => {}
+                        Err(e) => tracing::debug!("packet handling error: {e}"),
                     }
                 }
             }
@@ -299,7 +314,8 @@ where
 
 struct Router<K> {
     by_addr: HashMap<SocketAddr, K>,
-    /// Sessions that receive what comes from an address without keeping others from claiming it.
+    /// Sessions that receive what comes from an address without keeping others from claiming it:
+    /// those that ICE has verified to use it, and the former holder while it is closing.
     sharing: HashMap<SocketAddr, HashSet<K>>,
     provisional: HashMap<SocketAddr, HashSet<K>>,
     by_ufrag: HashMap<String, K>,
@@ -318,15 +334,17 @@ impl<K> Default for Router<K> {
 
 impl<K: Eq + Hash + Clone> Router<K> {
     fn route(&self, from: SocketAddr, datagram: &[u8]) -> Vec<K> {
+        let is_stun = stun::is_stun(datagram);
+        if is_stun
+            && let Some(ufrag) = stun::local_ufrag(datagram)
+            && let Some(id) = self.by_ufrag.get(&ufrag)
+        {
+            return vec![id.clone()];
+        }
         let mut ids = Vec::new();
         if let Some(id) = self.by_addr.get(&from) {
             ids.push(id.clone());
-        } else if stun::is_stun(datagram) {
-            if let Some(ufrag) = stun::local_ufrag(datagram)
-                && let Some(id) = self.by_ufrag.get(&ufrag)
-            {
-                return vec![id.clone()];
-            }
+        } else if is_stun {
             ids.extend(self.provisional.get(&from).into_iter().flatten().cloned());
         }
         for id in self.sharing.get(&from).into_iter().flatten() {
@@ -347,6 +365,19 @@ impl<K: Eq + Hash + Clone> Router<K> {
 
     fn note_sent(&mut self, addr: SocketAddr, id: &K) {
         self.provisional.entry(addr).or_default().insert(id.clone());
+    }
+
+    /// A peer with several network interfaces may send from another address than the one that was
+    /// selected. Once a check from there has passed, the session receives everything from it.
+    fn verified(&mut self, addr: SocketAddr, id: &K) {
+        let of_addr = self.sharing.get(&addr);
+        if of_addr.is_some_and(|ids| ids.contains(id) || ids.len() >= MAX_SESSIONS_PER_ADDR) {
+            return;
+        }
+        let of_session = self.sharing.values().filter(|ids| ids.contains(id));
+        if of_session.count() < MAX_VERIFIED_ADDRS {
+            self.sharing.entry(addr).or_default().insert(id.clone());
+        }
     }
 
     /// Gives up the claim on `addr`, but keeps receiving from there until `release`.
@@ -457,6 +488,55 @@ mod routing_tests {
         router.release(&"first", "y", None);
         assert!(router.route(addr(1), &BINDING_RESPONSE).is_empty());
         assert!(router.provisional.is_empty());
+    }
+
+    #[test]
+    fn a_verified_address_is_shared_with_the_session_that_claimed_it() {
+        let mut router = Router::default();
+        router.verified(addr(1), &"early");
+        router.claim_addr(addr(1), &"holder");
+        router.verified(addr(1), &"late");
+        router.verified(addr(2), &"holder");
+
+        let routed = sorted(router.route(addr(1), b"dtls or sctp bytes"));
+        assert_eq!(routed, vec!["early", "holder", "late"]);
+        assert_eq!(router.route(addr(2), b"dtls or sctp bytes"), vec!["holder"]);
+
+        router.release(&"holder", "x", Some(addr(1)));
+        let routed = sorted(router.route(addr(1), b"dtls or sctp bytes"));
+        assert_eq!(routed, vec!["early", "late"]);
+        assert!(router.route(addr(2), b"dtls or sctp bytes").is_empty());
+    }
+
+    #[test]
+    fn a_session_receives_from_a_limited_number_of_verified_addresses() {
+        let mut router = Router::default();
+        for port in 1..=100 {
+            router.verified(addr(port), &"many");
+            router.verified(addr(port), &"many");
+        }
+        router.verified(addr(100), &"other");
+
+        assert_eq!(router.sharing.len(), MAX_VERIFIED_ADDRS + 1);
+        assert_eq!(router.route(addr(1), b"dtls or sctp bytes"), vec!["many"]);
+        assert_eq!(router.route(addr(100), b"dtls or sctp bytes"), ["other"]);
+    }
+
+    #[test]
+    fn a_limited_number_of_sessions_share_an_address() {
+        let mut router = Router::default();
+        router.claim_addr(addr(1), &0);
+        for id in 0..100 {
+            router.verified(addr(1), &id);
+        }
+        assert_eq!(
+            router.route(addr(1), b"dtls or sctp bytes").len(),
+            MAX_SESSIONS_PER_ADDR
+        );
+
+        router.release(&0, "x", Some(addr(1)));
+        router.claim_addr(addr(1), &100);
+        assert!(router.route(addr(1), b"dtls or sctp bytes").contains(&100));
     }
 
     struct Peer {
@@ -612,20 +692,35 @@ mod pool_tests {
             }
         }
 
+        /// Like a crash after which the same socket is used again.
+        fn forget_everything(&mut self) {
+            for (key, entry) in self.pool.entries.drain() {
+                let router = &mut self.pool.router;
+                router.release(&key, &entry.local_ufrag, entry.remote_addr);
+            }
+            self.pool.keys.clear();
+        }
+
         fn send(&mut self, id: u32, data: &[u8]) {
             self.pool.send(id, Channel::Reliable, data.into());
         }
     }
 
     fn dial(client: &mut Side, client_id: u32, server: &mut Side, server_id: u32) {
+        let (offerer, ufrag) = offer(client.pool.local_addr().unwrap(), server, server_id);
+        client.pool.add(client_id, offerer, ufrag);
+    }
+
+    /// The client end of a new session of the server's, and its ufrag.
+    fn offer(client: SocketAddr, server: &mut Side, server_id: u32) -> (Connection, String) {
         let now = Instant::now();
-        let local = |side: &Side| side.pool.local_addr().unwrap();
-        let (session, description) = Session::new(local(client), true, now).unwrap();
+        let (session, description) = Session::new(client, true, now).unwrap();
         let client_ufrag = description.ice.ufrag.clone();
         let (mut offerer, offers) =
             Connection::connect(session, description, 7, "net".to_string(), IceMode::Full);
 
-        let (session, description) = Session::new(local(server), false, now).unwrap();
+        let local = server.pool.local_addr().unwrap();
+        let (session, description) = Session::new(local, false, now).unwrap();
         let server_ufrag = description.ice.ufrag.clone();
         let (remote, candidates) = Connection::parse_offer(&offers[0]).unwrap();
         let (answerer, answers) = Connection::accept(
@@ -641,8 +736,8 @@ mod pool_tests {
         offerer
             .handle(ConnectionInput::Signal(answers[0].clone(), now))
             .unwrap();
-        client.pool.add(client_id, offerer, client_ufrag);
         server.pool.add(server_id, answerer, server_ufrag);
+        (offerer, client_ufrag)
     }
 
     fn all_acknowledged(side: &mut Side) -> bool {
@@ -798,16 +893,50 @@ mod pool_tests {
         let (mut clients, mut server) = connected::<1>();
         server.send(0, b"never acknowledged");
         server.pool.close(&0);
-        // The client starts over on the same socket without having said goodbye.
-        let (key, entry) = clients[0].pool.entries.drain().next().unwrap();
-        let router = &mut clients[0].pool.router;
-        router.release(&key, &entry.local_ufrag, entry.remote_addr);
+        clients[0].forget_everything();
         dial(&mut clients[0], 1, &mut server, 1);
 
         drive_until(&mut clients, &mut server, |_, server| {
             server.ready == [0, 1]
         });
         assert!(server.pool.is_closing());
+        clients[0].send(1, b"hello");
+        drive_until(&mut clients, &mut server, |_, server| {
+            server.messages == [(1, b"hello".to_vec())]
+        });
+    }
+
+    /// The new session has both the id and the address of the one that is still closing.
+    #[test]
+    fn a_session_opens_while_its_predecessor_is_still_delivering() {
+        let (mut clients, mut server) = connected::<1>();
+        server.send(0, &[1; 300_000]);
+        server.pool.close(&0);
+        dial(&mut clients[0], 1, &mut server, 0);
+        assert!(server.pool.is_closing());
+
+        drive_until(&mut clients, &mut server, |clients, server| {
+            server.ready == [0, 0] && clients[0].ready == [0, 1]
+        });
+        server.send(0, b"new");
+        drive_until(&mut clients, &mut server, |clients, server| {
+            clients[0].messages.len() == 2 && clients[0].failed == [0] && !server.pool.is_closing()
+        });
+        let messages = [(0, vec![1; 300_000]), (1, b"new".to_vec())];
+        clients[0].messages.sort();
+        assert_eq!(clients[0].messages, messages);
+        assert!(server.failed.is_empty());
+    }
+
+    #[test]
+    fn a_client_that_starts_over_on_its_socket_joins_before_its_old_session_ends() {
+        let (mut clients, mut server) = connected::<1>();
+        clients[0].forget_everything();
+        dial(&mut clients[0], 1, &mut server, 1);
+        drive_until(&mut clients, &mut server, |clients, server| {
+            server.ready == [0, 1] && clients[0].ready == [0, 1]
+        });
+        assert!(server.failed.is_empty());
         clients[0].send(1, b"hello");
         drive_until(&mut clients, &mut server, |_, server| {
             server.messages == [(1, b"hello".to_vec())]
@@ -825,5 +954,122 @@ mod pool_tests {
             clients.iter().all(|client| client.failed == [0])
         });
         assert_eq!(clients[0].messages, [(0, b"last words".to_vec())]);
+    }
+
+    fn socket() -> UdpSocket {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    }
+
+    /// A client that checks every address pair from both of its interfaces, answers a check from
+    /// where it came in, and sends everything else from the second one.
+    #[test]
+    fn a_client_that_sends_from_another_address_than_the_selected_one_joins() {
+        let interfaces = [socket(), socket()];
+        let mut server = Side::new();
+        let server_addr = server.pool.local_addr().unwrap();
+        let (mut client, _) = offer(interfaces[0].local_addr().unwrap(), &mut server, 0);
+
+        let mut buf = [0; 2048];
+        let mut ready = false;
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received.is_empty() || server.messages.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "ready: client {ready}, server {:?}",
+                server.ready
+            );
+            let mut inbound = vec![(1, None)];
+            for (interface, socket) in interfaces.iter().enumerate() {
+                while let Ok((len, _)) = socket.recv_from(&mut buf) {
+                    inbound.push((interface, Some(buf[..len].to_vec())));
+                }
+            }
+            for (interface, packet) in inbound {
+                let now = Instant::now();
+                let _ = client.handle(match packet {
+                    Some(data) => ConnectionInput::Packet(data.into(), server_addr, now),
+                    None => ConnectionInput::Timeout(now),
+                });
+                while let Some(output) = client.poll() {
+                    match output {
+                        SessionOutput::Send(data, to) => {
+                            let from = match &data[..] {
+                                data if data.starts_with(&BINDING_REQUEST) => &interfaces[..],
+                                data if stun::is_stun(data) => &interfaces[interface..=interface],
+                                _ => &interfaces[1..],
+                            };
+                            for socket in from {
+                                socket.send_to(&data, to).unwrap();
+                            }
+                        }
+                        SessionOutput::Event(SessionEvent::Ready) => {
+                            ready = true;
+                            let hello = ConnectionInput::Send(
+                                Channel::Reliable,
+                                b"hello".to_vec().into(),
+                                now,
+                            );
+                            client.handle(hello).unwrap();
+                        }
+                        SessionOutput::Message(_, data) => received.push(data),
+                        _ => {}
+                    }
+                }
+            }
+            let was_ready = !server.ready.is_empty();
+            server.drive();
+            if !was_ready && !server.ready.is_empty() {
+                server.send(0, b"welcome");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert_eq!(server.messages, [(0, b"hello".to_vec())]);
+        assert_eq!(received, [b"welcome".to_vec()]);
+        let selected = server.pool.entries.values().next().unwrap().remote_addr;
+        assert_eq!(selected, Some(interfaces[0].local_addr().unwrap()));
+    }
+
+    #[test]
+    fn a_check_without_the_credentials_of_a_session_verifies_no_address() {
+        let mut server = Side::new();
+        let server_addr = server.pool.local_addr().unwrap();
+        let (home, stranger) = (socket(), socket());
+        let (mut client, _) = offer(home.local_addr().unwrap(), &mut server, 0);
+        let mut now = Instant::now();
+        let check = loop {
+            match client.poll() {
+                Some(SessionOutput::Send(data, _)) if data.starts_with(&BINDING_REQUEST) => {
+                    break data;
+                }
+                Some(_) => {}
+                None => {
+                    now += Duration::from_millis(50);
+                    client.handle(ConnectionInput::Timeout(now)).unwrap();
+                }
+            }
+        };
+
+        // The ufrag in them leads to the session, but its ICE agent has to vouch for the sender.
+        let mut forged = check.clone();
+        let last = forged.len() - 1;
+        forged[last - 20] ^= 1;
+        let mut indication = check.clone();
+        indication[1] = 0x11;
+        for datagram in [&forged, &indication] {
+            stranger.send_to(datagram, server_addr).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        server.drive();
+        assert!(server.pool.router.sharing.is_empty());
+
+        home.send_to(&check, server_addr).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        server.drive();
+        let shared: Vec<_> = server.pool.router.sharing.keys().copied().collect();
+        assert_eq!(shared, [home.local_addr().unwrap()]);
     }
 }
