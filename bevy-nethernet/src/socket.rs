@@ -1,7 +1,11 @@
 use nethernet::util::endpoint::advertisable;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+
+/// Receive buffer asked for on a media socket. Every session of a server shares that one socket, so
+/// the buffer has to hold what all of them send between two updates.
+const RECV_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 
 pub(crate) fn local_bind_addr() -> SocketAddr {
     let probe = || -> std::io::Result<IpAddr> {
@@ -48,6 +52,7 @@ pub(crate) fn bind_media(config: MediaConfig) -> std::io::Result<ServerMedia> {
         .media_addr
         .unwrap_or(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
     let socket = UdpSocket::bind(addr)?;
+    enlarge_recv_buffer(&socket);
     let bound = socket.local_addr()?;
     let (local_addr, advertised) = match config.advertised_ip {
         Some(ip) => (SocketAddr::new(ip, bound.port()), vec![ip]),
@@ -65,6 +70,37 @@ pub(crate) fn bind_media(config: MediaConfig) -> std::io::Result<ServerMedia> {
         local_addr,
         advertised,
     })
+}
+
+fn enlarge_recv_buffer(socket: &UdpSocket) {
+    let socket = SockRef::from(socket);
+    let default = socket.recv_buffer_size().unwrap_or(0);
+    let accepted = trial_size(default)
+        .filter(|granted| *granted > default)
+        .and_then(|_| largest_accepted(default, |size| socket.set_recv_buffer_size(size)));
+    tracing::debug!(
+        "media socket receive buffer: {default} bytes by default, {accepted:?} accepted, {:?} now",
+        socket.recv_buffer_size()
+    );
+}
+
+/// The buffer another socket ends up with. It can be smaller than `default` where the system's
+/// default was raised above what a program may ask for, and could not be set back then.
+fn trial_size(default: usize) -> Option<usize> {
+    let trial = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    largest_accepted(default, |size| trial.set_recv_buffer_size(size))?;
+    trial.recv_buffer_size().ok()
+}
+
+/// Offers `RECV_BUFFER_SIZE` to `set`, then ever smaller sizes down to `default`. Linux, Windows
+/// and macOS cut a size above the system's limit down to it, but BSD systems refuse it.
+fn largest_accepted(
+    default: usize,
+    mut set: impl FnMut(usize) -> std::io::Result<()>,
+) -> Option<usize> {
+    std::iter::successors(Some(RECV_BUFFER_SIZE), |size| Some(size / 2))
+        .take_while(|size| *size > default)
+        .find(|size| set(*size).is_ok())
 }
 
 pub(crate) fn bind_discovery_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
@@ -231,5 +267,31 @@ mod advertise_tests {
         assert!(bound.ip().is_unspecified());
         assert_eq!(media.local_addr, SocketAddr::new(public, bound.port()));
         assert_eq!(media.advertised, vec![public]);
+    }
+
+    #[test]
+    fn server_media_gets_more_receive_buffer_than_a_plain_socket() {
+        let size = |socket: &UdpSocket| SockRef::from(socket).recv_buffer_size().unwrap();
+        let plain = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let media = bind_media(MediaConfig::default()).unwrap();
+        let default = size(&plain);
+        let expected = trial_size(default).unwrap_or(0).max(default);
+        assert_eq!(size(&media.socket), expected);
+    }
+
+    #[test]
+    fn a_receive_buffer_the_system_refuses_is_asked_for_again_smaller() {
+        let limited_to = |limit| {
+            move |size| match size <= limit {
+                true => Ok(()),
+                false => Err(std::io::Error::other("no buffer space available")),
+            }
+        };
+        assert_eq!(
+            largest_accepted(42_080, limited_to(2_000_000)),
+            Some(RECV_BUFFER_SIZE / 4)
+        );
+        assert_eq!(largest_accepted(42_080, limited_to(42_080)), None);
+        assert_eq!(largest_accepted(RECV_BUFFER_SIZE, limited_to(0)), None);
     }
 }

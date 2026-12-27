@@ -126,6 +126,10 @@ With the `tls` feature, `set_tls` serves HTTPS and `NetherHttpClient` can join `
   one, `send_unreliable` and `recv_unreliable` the other.
 - `NetherServer` answers LAN discovery with the data from `set_server_data`, and
   `NetherClient::discovered` lists the servers that answered.
+- All sessions of a server share one UDP socket, which is only read in `update`. What arrives in
+  between waits in the socket's receive buffer, and packets that don't fit are lost and have to be
+  sent again, so update often. The server asks for a 4 MiB buffer; Linux grants at most
+  `net.core.rmem_max`, which is often much lower and worth raising for many players.
 - Peers that gathered no candidate reachable from another network get candidates inferred from
   their signaling address. `set_infer_peer_candidates(false)` turns that off.
 
