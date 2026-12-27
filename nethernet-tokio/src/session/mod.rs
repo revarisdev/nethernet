@@ -435,7 +435,7 @@ impl Driver {
         tokio::select! {
             biased;
 
-            sent = tx.send(data) => sent.is_ok(),
+            _ = tx.send(data) => true,
             _ = self.close_token.cancelled() => false,
         }
     }

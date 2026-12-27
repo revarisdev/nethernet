@@ -1,5 +1,6 @@
 //! Two sessions on real sockets whose datagrams pass a relay that can delay or swallow them.
 use super::*;
+use futures::future::join_all;
 use nethernet::connection::IceMode;
 use nethernet::session::Session as SansSession;
 use std::future::poll_fn;
@@ -247,4 +248,20 @@ async fn a_closing_session_gives_up_on_a_peer_that_vanished() {
     timeout(LINGER + Duration::from_secs(1), sender.task_ended())
         .await
         .expect("the task should not wait for ever");
+}
+
+#[tokio::test]
+async fn a_session_keeps_answering_after_its_reliable_receiver_is_dropped() {
+    let (sender, receiver, _relay) = connected().await;
+    drop(receiver.reliable);
+
+    let unread = messages(20_000, 10);
+    for sent in join_all(unread.iter().map(|m| sender.session.send(m.clone()))).await {
+        sent.unwrap();
+    }
+
+    sender.session.close().await.unwrap();
+    timeout(Duration::from_secs(5), sender.task_ended())
+        .await
+        .expect("everything should be acknowledged soon");
 }
