@@ -187,6 +187,11 @@ where
         }
     }
 
+    pub(crate) fn buffered_amount(&mut self, id: &K) -> Option<usize> {
+        let entry = self.open_mut(id)?;
+        Some(entry.connection.get().buffered_amount())
+    }
+
     pub(crate) fn next_timeout(&self) -> Option<Duration> {
         let now = Instant::now();
         self.entries

@@ -281,6 +281,13 @@ impl NetherHttpServer {
         Ok(())
     }
 
+    /// Bytes sent to this session that the peer has not acknowledged yet, those still queued here
+    /// included; `None` for an unknown session. A value that keeps growing means that the peer's
+    /// line can't keep up, and everything sent now waits behind it.
+    pub fn buffered_amount(&mut self, id: &NetherSessionId) -> Option<usize> {
+        self.pool.buffered_amount(id)
+    }
+
     pub fn recv(&mut self) -> Option<(NetherSessionId, Box<[u8]>)> {
         self.received.pop_front()
     }

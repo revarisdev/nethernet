@@ -461,6 +461,14 @@ impl NetherHttpClient {
         Ok(())
     }
 
+    /// Bytes sent that the server has not acknowledged yet, those still queued here included; 0
+    /// without a connection. A value that keeps growing means that the line can't keep up, and
+    /// everything sent now waits behind it.
+    pub fn buffered_amount(&mut self) -> usize {
+        let pool = self.pool.as_mut();
+        pool.and_then(|pool| pool.buffered_amount(&())).unwrap_or(0)
+    }
+
     pub fn recv(&mut self) -> Option<Box<[u8]>> {
         self.received.pop_front()
     }

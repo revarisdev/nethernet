@@ -96,6 +96,36 @@ macro_rules! closing_tests {
             }
 
             #[test]
+            fn unacknowledged_bytes_are_counted_down_to_nothing() {
+                let (mut server, mut client) = $pair();
+                assert_eq!(client.buffered_amount(), 0);
+                $dial(&server, &mut client);
+                assert!(spin(Duration::from_secs(10), || {
+                    server.update();
+                    client.update();
+                    client.is_connected() && server.sessions().next().is_some()
+                }));
+                let id = server.sessions().next().unwrap().clone();
+
+                server.send(&id, LAST_WORDS).unwrap();
+                client.send(LAST_WORDS).unwrap();
+                assert!(server.buffered_amount(&id).unwrap() >= LAST_WORDS.len());
+                assert!(client.buffered_amount() >= LAST_WORDS.len());
+                assert!(spin(SOON, || {
+                    server.update();
+                    client.update();
+                    server.buffered_amount(&id) == Some(0) && client.buffered_amount() == 0
+                }));
+                assert!(server.recv().is_some() && client.recv().is_some());
+
+                server.send(&id, LAST_WORDS).unwrap();
+                server.disconnect(&id);
+                assert_eq!(server.buffered_amount(&id), None);
+                client.disconnect();
+                assert_eq!(client.buffered_amount(), 0);
+            }
+
+            #[test]
             fn a_client_is_told_when_its_server_exits_right_after_disconnect() {
                 let (mut server, mut client) = $pair();
                 $dial(&server, &mut client);
