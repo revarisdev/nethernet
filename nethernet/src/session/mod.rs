@@ -2,6 +2,8 @@
 mod dcep;
 mod dtls;
 mod ice;
+#[cfg(test)]
+mod link_tests;
 mod sctp;
 
 use crate::error::ProtocolError;
@@ -550,6 +552,10 @@ fn drain_dcep_and_data(
     let Some(assoc) = sctp.association_mut() else {
         return Ok(());
     };
+    if assoc.is_handshaking() {
+        // Data can overtake the COOKIE-ACK. Nothing can be answered yet, so it stays queued.
+        return Ok(());
+    }
 
     while let Some(mut stream) = assoc.accept_stream() {
         if let Ok(Some(chunks)) = stream.read()

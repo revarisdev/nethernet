@@ -1,0 +1,207 @@
+//! Two sessions joined by an in-memory link in virtual time whose packets a test can lose or delay.
+use super::*;
+use bytes::Bytes;
+use std::net::Ipv4Addr;
+
+const ONE_WAY: Duration = Duration::from_millis(40);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Offerer,
+    Answerer,
+}
+
+impl Side {
+    fn other(self) -> Self {
+        match self {
+            Side::Offerer => Side::Answerer,
+            Side::Answerer => Side::Offerer,
+        }
+    }
+
+    fn addr(self) -> SocketAddr {
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 40300 + self as u16)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Stun,
+    Dtls,
+    /// The sender's n-th encrypted record, which carries one SCTP packet each; counted from 1.
+    Record(usize),
+}
+
+enum Fate {
+    Deliver,
+    Drop,
+    Delay(Duration),
+}
+
+type Script = Box<dyn FnMut(Side, Kind) -> Fate>;
+
+struct Peer {
+    session: Session,
+    wake: Option<Instant>,
+    records: usize,
+    ready: Option<Instant>,
+    failed: Vec<Instant>,
+    messages: Vec<(Channel, Vec<u8>)>,
+}
+
+impl Peer {
+    fn new(session: Session) -> Self {
+        Self {
+            session,
+            wake: None,
+            records: 0,
+            ready: None,
+            failed: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+}
+
+struct Link {
+    now: Instant,
+    peers: [Peer; 2],
+    in_flight: Vec<(Instant, Side, Vec<u8>)>,
+    script: Script,
+}
+
+impl Link {
+    fn new(script: impl FnMut(Side, Kind) -> Fate + 'static) -> Self {
+        let now = Instant::now();
+        let (mut offerer, offer) = Session::new(Side::Offerer.addr(), true, now).unwrap();
+        let (mut answerer, answer) = Session::new(Side::Answerer.addr(), false, now).unwrap();
+        let offer = Description::parse(&offer.encode_full(offerer.local_candidates())).unwrap();
+        let answer = Description::parse(&answer.encode_full(answerer.local_candidates())).unwrap();
+        answerer
+            .handle(SessionInput::RemoteDescription(offer.0, offer.1, now))
+            .unwrap();
+        offerer
+            .handle(SessionInput::RemoteDescription(answer.0, answer.1, now))
+            .unwrap();
+
+        let mut link = Self {
+            now,
+            peers: [Peer::new(offerer), Peer::new(answerer)],
+            in_flight: Vec::new(),
+            script: Box::new(script),
+        };
+        link.collect(Side::Offerer);
+        link.collect(Side::Answerer);
+        link
+    }
+
+    fn peer(&mut self, side: Side) -> &mut Peer {
+        &mut self.peers[side as usize]
+    }
+
+    fn send(&mut self, from: Side, channel: Channel, data: &'static [u8]) {
+        let input = SessionInput::Send(channel, Bytes::from_static(data), self.now);
+        self.peer(from).session.handle(input).unwrap();
+        self.wake(from);
+    }
+
+    fn wake(&mut self, side: Side) {
+        let input = SessionInput::Timeout(self.now);
+        self.peer(side).session.handle(input).unwrap();
+        self.collect(side);
+    }
+
+    fn collect(&mut self, side: Side) {
+        let now = self.now;
+        while let Some(output) = self.peer(side).session.poll() {
+            let peer = &mut self.peers[side as usize];
+            match output {
+                SessionOutput::Send(data, _) => {
+                    let kind = match data[0] {
+                        0..=3 => Kind::Stun,
+                        23 => {
+                            peer.records += 1;
+                            Kind::Record(peer.records)
+                        }
+                        _ => Kind::Dtls,
+                    };
+                    let late = match (self.script)(side, kind) {
+                        Fate::Deliver => Duration::ZERO,
+                        Fate::Delay(late) => late,
+                        Fate::Drop => continue,
+                    };
+                    self.in_flight
+                        .push((now + ONE_WAY + late, side.other(), data));
+                }
+                SessionOutput::Event(SessionEvent::Ready) => peer.ready = Some(now),
+                SessionOutput::Event(SessionEvent::Failed) => peer.failed.push(now),
+                SessionOutput::Message(channel, data) => peer.messages.push((channel, data)),
+                SessionOutput::Wait(wait) => peer.wake = Some(now + wait),
+            }
+        }
+    }
+
+    fn run_until(&mut self, limit: Duration, mut done: impl FnMut(&Self) -> bool) {
+        let limit = self.now + limit;
+        while !done(self) {
+            let arrival = self.in_flight.iter().map(|(at, ..)| *at).min();
+            let wakes = self.peers.iter().filter_map(|peer| peer.wake);
+            let Some(next) = wakes.chain(arrival).min().filter(|next| *next <= limit) else {
+                self.now = limit;
+                return;
+            };
+            self.now = self.now.max(next);
+
+            for side in [Side::Offerer, Side::Answerer] {
+                let now = self.now;
+                let arrived =
+                    |(at, to, _): &mut (Instant, Side, Vec<u8>)| *at <= now && *to == side;
+                for (_, _, data) in self.in_flight.extract_if(.., arrived).collect::<Vec<_>>() {
+                    let packet = SessionInput::Packet(data.into(), side.other().addr(), now);
+                    self.peer(side).session.handle(packet).unwrap();
+                    self.wake(side);
+                }
+                if self.peer(side).wake.is_some_and(|wake| wake <= now) {
+                    self.wake(side);
+                }
+            }
+        }
+    }
+
+    fn run_for(&mut self, duration: Duration) {
+        self.run_until(duration, |_| false);
+    }
+}
+
+/// The offerer opens the channels in the same flight as its COOKIE-ACK, its second record.
+#[test]
+fn channels_opened_before_the_cookie_ack_arrives_still_become_ready() {
+    let cookie_retransmission = Duration::from_millis(1000) + ONE_WAY;
+    let late = Duration::from_millis(300);
+    for (fate, ready_after) in [
+        (
+            (|_| Fate::Drop) as fn(Duration) -> Fate,
+            cookie_retransmission,
+        ),
+        (Fate::Delay, ONE_WAY + late),
+    ] {
+        let mut link = Link::new(move |from, kind| match (from, kind) {
+            (Side::Offerer, Kind::Record(2)) => fate(late),
+            _ => Fate::Deliver,
+        });
+        link.run_until(Duration::from_secs(5), |link| link.peers[0].ready.is_some());
+        let offerer_ready = link.now;
+        link.send(Side::Offerer, Channel::Reliable, b"first");
+        link.send(Side::Offerer, Channel::Reliable, b"second");
+        link.run_for(Duration::from_secs(3));
+
+        let answerer = link.peer(Side::Answerer);
+        assert_eq!(answerer.ready, Some(offerer_ready + ready_after));
+        assert_eq!(
+            answerer.messages,
+            [
+                (Channel::Reliable, b"first".to_vec()),
+                (Channel::Reliable, b"second".to_vec())
+            ]
+        );
+    }
+}
