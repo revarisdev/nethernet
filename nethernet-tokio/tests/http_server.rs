@@ -246,6 +246,116 @@ async fn an_accepted_session_on_a_shared_media_socket_outlives_the_server() {
     assert_eq!(echoed.as_deref(), Some(&b"still here"[..]));
 }
 
+async fn connected_over(
+    media_addr: Option<SocketAddr>,
+) -> (NetherServer, AcceptedSession, NetherClient) {
+    let signaling = HttpSignalingServer::bind("127.0.0.1:0".parse().unwrap(), server_config())
+        .await
+        .unwrap();
+    let url = format!("http://{}", signaling.local_addr());
+    let mut listener = NetherServer::bind_with(
+        signaling,
+        ConnectionConfig {
+            media_addr,
+            ..server_connection_config()
+        },
+    )
+    .await
+    .unwrap();
+
+    let signaling = HttpSignaling::new(NETWORK_ID.to_string()).unwrap();
+    let (accepted, client) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            listener.accept(),
+            NetherClient::connect_with(signaling, url, client_config()),
+        )
+    })
+    .await
+    .expect("negotiation timed out");
+    (
+        listener,
+        accepted.unwrap(),
+        client.expect("failed to connect"),
+    )
+}
+
+async fn receive_all(client: &mut NetherClient) -> Vec<Bytes> {
+    let mut received = Vec::new();
+    while let Some(message) = client.recv().await.unwrap() {
+        received.push(message);
+    }
+    received
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_an_accepted_session_delivers_its_messages_and_ends_the_connection() {
+    let (_listener, accepted, mut client) = connected_over(None).await;
+    let sent: Vec<_> = (0..100).map(|i| Bytes::from(vec![i; 20_000])).collect();
+    for message in &sent {
+        accepted.session.send(message.clone()).await.unwrap();
+    }
+
+    drop(accepted);
+
+    let received = tokio::time::timeout(Duration::from_secs(10), receive_all(&mut client))
+        .await
+        .expect("the client should be told");
+    assert!(received == sent, "{} of {}", received.len(), sent.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_server_ends_its_sessions_before_it_gives_up_the_shared_media_socket() {
+    let media = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let media_addr = media.local_addr().unwrap();
+    drop(media);
+    let (listener, accepted, mut client) = connected_over(Some(media_addr)).await;
+    let sent: Vec<_> = (0..100).map(|i| Bytes::from(vec![i; 20_000])).collect();
+    for message in &sent {
+        accepted.session.send(message.clone()).await.unwrap();
+    }
+
+    drop((listener, accepted));
+
+    let received = tokio::time::timeout(Duration::from_secs(4), receive_all(&mut client))
+        .await
+        .expect("the client should be told");
+    assert!(received == sent, "{} of {}", received.len(), sent.len());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while std::net::UdpSocket::bind(media_addr).is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the media socket should be free again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_ends_tells_the_clients_it_never_accepted() {
+    for close_first in [true, false] {
+        let (url, mut listener) = serve(server_config()).await;
+        let signaling = HttpSignaling::new(NETWORK_ID.to_string()).unwrap();
+        let mut client = tokio::time::timeout(
+            Duration::from_secs(20),
+            NetherClient::connect_with(signaling, url, client_config()),
+        )
+        .await
+        .expect("negotiation timed out")
+        .expect("failed to connect");
+
+        if close_first {
+            listener.close().await.unwrap();
+        } else {
+            drop(listener);
+        }
+
+        let received = tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .expect("the client should be told")
+            .unwrap();
+        assert_eq!(received, None);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn binding_an_http_server_without_an_identity_is_refused() {
     let signaling = HttpSignalingServer::bind("127.0.0.1:0".parse().unwrap(), server_config())

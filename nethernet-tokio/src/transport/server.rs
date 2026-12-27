@@ -310,10 +310,11 @@ impl NetherServer {
 
         let (signal_tx, signal_rx) = mpsc::unbounded_channel();
         dispatchers.insert(key, signal_tx);
-        let closed = session.clone();
-        spawn_late_signal_forwarder(signal_rx, session.signal_sender(), async move {
-            closed.closed().await
-        });
+        spawn_late_signal_forwarder(
+            signal_rx,
+            session.signal_sender(),
+            session.close_token().cancelled_owned(),
+        );
 
         let incoming_tx = incoming_tx.clone();
         let signaling = signaling.clone();

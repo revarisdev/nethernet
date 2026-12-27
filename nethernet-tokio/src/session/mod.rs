@@ -1,5 +1,7 @@
 //! A connected session driven by one task, with reliable and unreliable channels and peer metadata.
 pub(crate) mod command;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use command::Command;
 
@@ -19,22 +21,21 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const MAX_IDLE: Duration = Duration::from_secs(1);
 
 const PACKET_CHANNEL_CAPACITY: usize = 1024;
 
-struct TaskGuard {
-    close_token: CancellationToken,
-    task: JoinHandle<()>,
-}
+/// How long a closing session waits for the peer to acknowledge what was sent; long enough for
+/// a lost packet to be sent again three times.
+const LINGER: Duration = Duration::from_secs(10);
 
-impl Drop for TaskGuard {
+struct CloseGuard(CancellationToken);
+
+impl Drop for CloseGuard {
     fn drop(&mut self) {
-        self.close_token.cancel();
-        self.task.abort();
+        self.0.cancel();
     }
 }
 
@@ -72,20 +73,21 @@ impl SessionSocket {
     }
 }
 
-/// Cloneable handle; the connection closes once every handle and receiver is dropped.
+/// Cloneable handle; the connection closes once every handle and receiver is dropped, as if by
+/// [`Session::close`].
 #[derive(Clone)]
 pub struct Session {
     local_addr: Addr,
     remote_addr: Addr,
     command_tx: mpsc::UnboundedSender<Command>,
     close_token: CancellationToken,
-    _guard: Arc<TaskGuard>,
+    _guard: Arc<CloseGuard>,
 }
 
 /// Incoming messages of one channel; yields None once the connection closes.
 pub struct SessionReceiver {
     rx: mpsc::Receiver<Bytes>,
-    _guard: Arc<TaskGuard>,
+    _guard: Arc<CloseGuard>,
 }
 
 impl SessionReceiver {
@@ -123,20 +125,23 @@ impl Session {
         let (ready_tx, ready_rx) = oneshot::channel();
         let close_token = CancellationToken::new();
 
-        let task = Self::drive(
+        let driver = Driver {
             socket,
             connection,
-            command_rx,
-            packet_tx,
-            unreliable_tx,
-            Some(ready_tx),
-            close_token.clone(),
-        );
-
-        let guard = Arc::new(TaskGuard {
+            reliable: Some(packet_tx),
+            unreliable: Some(unreliable_tx),
+            ready: Some(ready_tx),
             close_token: close_token.clone(),
-            task,
-        });
+            wake: Instant::now() + MAX_IDLE,
+            failed: false,
+            remote_addr: None,
+            rtt: None,
+            player: None,
+            host: None,
+        };
+        tokio::spawn(driver.run(command_rx));
+
+        let guard = Arc::new(CloseGuard(close_token.clone()));
 
         let session = Self {
             local_addr: local,
@@ -164,118 +169,8 @@ impl Session {
         self.command_tx.clone()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn drive(
-        mut socket: SessionSocket,
-        mut connection: SansConnection,
-        mut commands: mpsc::UnboundedReceiver<Command>,
-        packet_tx: mpsc::Sender<Bytes>,
-        unreliable_tx: mpsc::Sender<Bytes>,
-        mut ready_tx: Option<oneshot::Sender<()>>,
-        close_token: CancellationToken,
-    ) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 65536];
-            let mut wake = Instant::now() + MAX_IDLE;
-            let mut remote_addr = None;
-            let mut rtt = None;
-            let mut player: Option<Arc<PlayerInfo>> = None;
-            let mut host: Option<String> = None;
-
-            'drive: loop {
-                tokio::select! {
-                    biased;
-
-                    _ = close_token.cancelled() => break,
-                    received = socket.recv_from(&mut buf) => match received {
-                        Ok((data, from)) => {
-                            let now = Instant::now();
-                            let input = ConnectionInput::Packet(data, from, now);
-                            if let Err(e) = connection.handle(input) {
-                                tracing::debug!("packet handling error: {e}");
-                            }
-                        }
-                        Err(e) => tracing::debug!("recv error: {e}"),
-                    },
-                    command = commands.recv() => match command {
-                        Some(Command::Send(channel, data, reply)) => {
-                            let result = connection
-                                .handle(ConnectionInput::Send(channel, data, Instant::now()))
-                                .map_err(NetherError::from);
-                            let _ = reply.send(result);
-                        }
-                        Some(Command::Signal(signal)) => {
-                            if let Err(e) = connection.handle(ConnectionInput::Signal(signal, Instant::now())) {
-                                tracing::debug!("signal handling error: {e}");
-                            }
-                        }
-                        Some(Command::RemoteAddr(reply)) => {
-                            let _ = reply.send(remote_addr);
-                        }
-                        Some(Command::Rtt(reply)) => {
-                            let _ = reply.send(rtt);
-                        }
-                        Some(Command::SetPlayer(new_player)) => {
-                            player = Some(new_player);
-                        }
-                        Some(Command::Player(reply)) => {
-                            let _ = reply.send(player.clone());
-                        }
-                        Some(Command::SetHost(new_host)) => {
-                            host = Some(new_host);
-                        }
-                        Some(Command::Host(reply)) => {
-                            let _ = reply.send(host.clone());
-                        }
-                        None => break,
-                    },
-                    _ = tokio::time::sleep_until(wake.into()) => {
-                        let now = Instant::now();
-                        if let Err(e) = connection.handle(ConnectionInput::Timeout(now)) {
-                            tracing::debug!("timeout handling error: {e}");
-                        }
-                    }
-                }
-
-                while let Some(output) = connection.poll() {
-                    match output {
-                        SessionOutput::Send(data, to) => {
-                            if let Err(e) = socket.send_to(&data, to).await {
-                                tracing::debug!("send_to error: {e}");
-                            }
-                        }
-                        SessionOutput::Event(SessionEvent::Ready) => {
-                            remote_addr = connection.remote_addr();
-                            if let Some(tx) = ready_tx.take() {
-                                let _ = tx.send(());
-                            }
-                        }
-                        SessionOutput::Event(SessionEvent::Failed) => {
-                            tracing::debug!("session transport failed, closing");
-                            break 'drive;
-                        }
-                        SessionOutput::Message(Channel::Reliable, data) => {
-                            if packet_tx.send(Bytes::from(data)).await.is_err() {
-                                break;
-                            }
-                        }
-                        SessionOutput::Message(Channel::Unreliable, data) => {
-                            let _ = unreliable_tx.try_send(Bytes::from(data));
-                        }
-                        SessionOutput::Wait(wait) => {
-                            wake = Instant::now() + wait.min(MAX_IDLE);
-                        }
-                    }
-                }
-
-                if let Some(addr) = connection.remote_addr() {
-                    socket.claim(addr);
-                }
-                rtt = connection.rtt();
-            }
-
-            close_token.cancel();
-        })
+    pub(crate) fn close_token(&self) -> CancellationToken {
+        self.close_token.clone()
     }
 
     pub async fn send(&self, data: Bytes) -> Result<()> {
@@ -288,6 +183,9 @@ impl Session {
     }
 
     async fn send_on(&self, channel: Channel, data: Bytes) -> Result<()> {
+        if self.close_token.is_cancelled() {
+            return Err(NetherError::ConnectionClosed);
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.command_tx
             .send(Command::Send(channel, data, reply_tx))
@@ -296,6 +194,10 @@ impl Session {
     }
 
     /// Starts closing and returns without waiting for teardown.
+    ///
+    /// Nothing more is received or accepted for sending. What was accepted before is still
+    /// delivered in the background, for at most 10 seconds and only while the runtime runs; then
+    /// the peer is told that the session ended.
     pub async fn close(&self) -> Result<()> {
         self.close_token.cancel();
         Ok(())
@@ -358,5 +260,183 @@ impl Session {
 
     pub async fn is_closed(&self) -> bool {
         self.close_token.is_cancelled()
+    }
+}
+
+/// The task that owns the connection of one session.
+struct Driver {
+    socket: SessionSocket,
+    connection: SansConnection,
+    reliable: Option<mpsc::Sender<Bytes>>,
+    unreliable: Option<mpsc::Sender<Bytes>>,
+    ready: Option<oneshot::Sender<()>>,
+    close_token: CancellationToken,
+    wake: Instant,
+    failed: bool,
+    remote_addr: Option<SocketAddr>,
+    rtt: Option<Duration>,
+    player: Option<Arc<PlayerInfo>>,
+    host: Option<String>,
+}
+
+impl Driver {
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+        let mut buf = vec![0u8; 65536];
+        let close_token = self.close_token.clone();
+
+        while !self.failed {
+            tokio::select! {
+                biased;
+
+                _ = close_token.cancelled() => break,
+                received = self.socket.recv_from(&mut buf) => self.handle_received(received),
+                command = commands.recv() => match command {
+                    Some(command) => self.handle_command(command),
+                    None => break,
+                },
+                _ = tokio::time::sleep_until(self.wake.into()) => self.handle_timeout(),
+            }
+            self.flush().await;
+        }
+
+        close_token.cancel();
+        self.reliable = None;
+        self.unreliable = None;
+        commands.close();
+        if !self.failed {
+            while let Ok(command) = commands.try_recv() {
+                self.handle_command(command);
+            }
+            if tokio::time::timeout(LINGER, self.drain(&mut buf))
+                .await
+                .is_err()
+            {
+                tracing::debug!("closing with messages the peer has not acknowledged");
+            }
+        }
+        drop(commands);
+
+        self.connection.close(Instant::now());
+        self.flush().await;
+    }
+
+    /// Keeps the connection going until the peer has acknowledged everything sent.
+    async fn drain(&mut self, buf: &mut [u8]) {
+        self.flush().await;
+        while !self.failed && self.connection.buffered_amount() > 0 {
+            tokio::select! {
+                biased;
+
+                received = self.socket.recv_from(buf) => self.handle_received(received),
+                _ = tokio::time::sleep_until(self.wake.into()) => self.handle_timeout(),
+            }
+            self.flush().await;
+        }
+    }
+
+    fn handle_received(&mut self, received: io::Result<(Box<[u8]>, SocketAddr)>) {
+        match received {
+            Ok((data, from)) => {
+                let input = ConnectionInput::Packet(data, from, Instant::now());
+                if let Err(e) = self.connection.handle(input) {
+                    tracing::debug!("packet handling error: {e}");
+                }
+            }
+            Err(e) => tracing::debug!("recv error: {e}"),
+        }
+    }
+
+    fn handle_timeout(&mut self) {
+        let input = ConnectionInput::Timeout(Instant::now());
+        if let Err(e) = self.connection.handle(input) {
+            tracing::debug!("timeout handling error: {e}");
+        }
+    }
+
+    fn handle_command(&mut self, command: Command) {
+        match command {
+            Command::Send(channel, data, reply) => {
+                let result = self
+                    .connection
+                    .handle(ConnectionInput::Send(channel, data, Instant::now()))
+                    .map_err(NetherError::from);
+                let _ = reply.send(result);
+            }
+            Command::Signal(signal) => {
+                let input = ConnectionInput::Signal(signal, Instant::now());
+                if let Err(e) = self.connection.handle(input) {
+                    tracing::debug!("signal handling error: {e}");
+                }
+            }
+            Command::RemoteAddr(reply) => {
+                let _ = reply.send(self.remote_addr);
+            }
+            Command::Rtt(reply) => {
+                let _ = reply.send(self.rtt);
+            }
+            Command::SetPlayer(player) => self.player = Some(player),
+            Command::Player(reply) => {
+                let _ = reply.send(self.player.clone());
+            }
+            Command::SetHost(host) => self.host = Some(host),
+            Command::Host(reply) => {
+                let _ = reply.send(self.host.clone());
+            }
+        }
+    }
+
+    /// Carries out what the connection asks for and refreshes what is known about the peer.
+    async fn flush(&mut self) {
+        while let Some(output) = self.connection.poll() {
+            match output {
+                SessionOutput::Send(data, to) => {
+                    if let Err(e) = self.socket.send_to(&data, to).await {
+                        tracing::debug!("send_to error: {e}");
+                    }
+                }
+                SessionOutput::Event(SessionEvent::Ready) => {
+                    self.remote_addr = self.connection.remote_addr();
+                    if let Some(tx) = self.ready.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                SessionOutput::Event(SessionEvent::Failed) => {
+                    tracing::debug!("session transport failed, closing");
+                    self.failed = true;
+                    return;
+                }
+                SessionOutput::Message(Channel::Reliable, data) => {
+                    if !self.deliver(Bytes::from(data)).await {
+                        break;
+                    }
+                }
+                SessionOutput::Message(Channel::Unreliable, data) => {
+                    if let Some(tx) = &self.unreliable {
+                        let _ = tx.try_send(Bytes::from(data));
+                    }
+                }
+                SessionOutput::Wait(wait) => {
+                    self.wake = Instant::now() + wait.min(MAX_IDLE);
+                }
+            }
+        }
+
+        if let Some(addr) = self.connection.remote_addr() {
+            self.socket.claim(addr);
+        }
+        self.rtt = self.connection.rtt();
+    }
+
+    /// Whether flushing can go on. A full channel holds the session up until it is read or closed.
+    async fn deliver(&mut self, data: Bytes) -> bool {
+        let Some(tx) = &self.reliable else {
+            return true;
+        };
+        tokio::select! {
+            biased;
+
+            sent = tx.send(data) => sent.is_ok(),
+            _ = self.close_token.cancelled() => false,
+        }
     }
 }
