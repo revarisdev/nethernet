@@ -202,9 +202,6 @@ impl NetherClient {
             let _ = self.signaler.handle(LanSignalerInput::Signal(signal, now));
         }
 
-        if self.connected {
-            self.pool.remove(());
-        }
         self.pool.add((), connection, local_ufrag);
         self.connected = true;
         self.connecting_deadline = Some(now + self.timeouts.negotiation);
@@ -215,10 +212,15 @@ impl NetherClient {
         Ok(())
     }
 
+    /// Ends the connection. What was already sent is still delivered by later calls of `update`, for
+    /// at most 10 seconds, and then the server is told; with nothing left to deliver, at once.
+    ///
+    /// Before exiting, keep updating while `is_closing` returns true. Dropping the client tells the
+    /// server too, but does not send lost packets again.
     pub fn disconnect(&mut self) {
         self.connecting_deadline = None;
         if self.connected {
-            self.pool.remove(());
+            self.pool.close(&());
             self.connected = false;
         }
         if self.ready {
@@ -259,6 +261,11 @@ impl NetherClient {
         self.received_unreliable.pop_front()
     }
 
+    /// Whether a former connection is still delivering what was sent on it.
+    pub fn is_closing(&self) -> bool {
+        self.pool.is_closing()
+    }
+
     pub fn next_event(&mut self) -> Option<NetherClientEvent> {
         self.events.pop_front()
     }
@@ -288,7 +295,7 @@ impl NetherClient {
             }
         }
 
-        if !self.connected {
+        if !self.connected && !self.pool.is_closing() {
             return;
         }
 
@@ -324,7 +331,7 @@ impl NetherClient {
                 return;
             }
             self.connecting_deadline = None;
-            self.pool.remove(());
+            self.pool.close(&());
             self.connected = false;
             self.events.push_back(NetherClientEvent::Disconnected);
         }
@@ -347,7 +354,7 @@ impl NetherClient {
                 );
                 let _ = self.signaler.handle(LanSignalerInput::Signal(refusal, now));
                 self.connecting_deadline = None;
-                self.pool.remove(());
+                self.pool.close(&());
                 self.connected = false;
                 self.events.push_back(NetherClientEvent::Disconnected);
             }

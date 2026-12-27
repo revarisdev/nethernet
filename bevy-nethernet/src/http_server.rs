@@ -289,12 +289,22 @@ impl NetherHttpServer {
         self.received_unreliable.pop_front()
     }
 
+    /// Ends the session. What it was already sent is still delivered by later calls of `update`, for
+    /// at most 10 seconds, and then the peer is told; with nothing left to deliver, at once.
+    ///
+    /// Before exiting, keep updating while `is_closing` returns true. Dropping the server tells all
+    /// peers too, but does not send lost packets again.
     pub fn disconnect(&mut self, id: &NetherSessionId) {
         if self.sessions.remove(id).is_some() {
-            self.pool.remove(id.clone());
+            self.pool.close(id);
             self.events
                 .push_back(NetherHttpServerEvent::SessionDisconnected(id.clone()));
         }
+    }
+
+    /// Whether a disconnected session is still delivering what it was sent.
+    pub fn is_closing(&self) -> bool {
+        self.pool.is_closing()
     }
 
     pub fn next_event(&mut self) -> Option<NetherHttpServerEvent> {
@@ -338,7 +348,7 @@ impl NetherHttpServer {
             keep
         });
         for id in expired {
-            self.pool.remove(id);
+            self.pool.close(&id);
         }
     }
 

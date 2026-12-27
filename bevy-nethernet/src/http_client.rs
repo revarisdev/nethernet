@@ -212,6 +212,8 @@ pub struct NetherHttpClient {
     join: Option<Join>,
     query: Option<Query>,
     pool: Option<SessionPool<()>>,
+    /// Pools of former connections that still have something to deliver.
+    closing: Vec<SessionPool<()>>,
     connected: bool,
     connecting_deadline: Option<Instant>,
     timeouts: Timeouts,
@@ -236,6 +238,7 @@ impl Default for NetherHttpClient {
             join: None,
             query: None,
             pool: None,
+            closing: Vec::new(),
             connected: false,
             connecting_deadline: None,
             timeouts: Timeouts::default(),
@@ -345,7 +348,7 @@ impl NetherHttpClient {
     /// The id names this client in the join path; the URL is http(s) and its port defaults to 80 or 443.
     pub fn connect(&mut self, local_network_id: String, server_url: String) -> std::io::Result<()> {
         self.join = None;
-        self.pool = None;
+        self.close_pool();
         self.connected = false;
         self.ready = false;
         self.remote_addr = None;
@@ -415,9 +418,14 @@ impl NetherHttpClient {
         self.tls.dial(target.secure, &target.host, addr)
     }
 
+    /// Ends the connection. What was already sent is still delivered by later calls of `update`, for
+    /// at most 10 seconds, and then the server is told; with nothing left to deliver, at once.
+    ///
+    /// Before exiting, keep updating while `is_closing` returns true. Dropping the client tells the
+    /// server too, but does not send lost packets again.
     pub fn disconnect(&mut self) {
         self.join = None;
-        self.pool = None;
+        self.close_pool();
         self.connected = false;
         self.connecting_deadline = None;
         if self.ready {
@@ -425,6 +433,15 @@ impl NetherHttpClient {
             self.remote_addr = None;
             self.rtt = None;
             self.events.push_back(NetherHttpClientEvent::Disconnected);
+        }
+    }
+
+    fn close_pool(&mut self) {
+        if let Some(mut pool) = self.pool.take() {
+            pool.close(&());
+            if pool.is_closing() {
+                self.closing.push(pool);
+            }
         }
     }
 
@@ -452,6 +469,11 @@ impl NetherHttpClient {
         self.received_unreliable.pop_front()
     }
 
+    /// Whether a former connection is still delivering what was sent on it.
+    pub fn is_closing(&self) -> bool {
+        !self.closing.is_empty()
+    }
+
     pub fn next_event(&mut self) -> Option<NetherHttpClientEvent> {
         self.events.pop_front()
     }
@@ -459,6 +481,10 @@ impl NetherHttpClient {
     pub fn update(&mut self) {
         let now = Instant::now();
         self.update_query(now);
+        self.closing.retain_mut(|pool| {
+            pool.drive(&mut Vec::new());
+            pool.is_closing()
+        });
 
         if let Some(mut join) = self.join.take() {
             match drive_join(join.state) {
@@ -558,7 +584,7 @@ impl NetherHttpClient {
             }
             let was_ready = self.ready;
             self.join = None;
-            self.pool = None;
+            self.close_pool();
             self.connected = false;
             self.connecting_deadline = None;
             self.ready = false;

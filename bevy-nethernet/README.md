@@ -124,6 +124,8 @@ With the `tls` feature, `set_tls` serves HTTPS and `NetherHttpClient` can join `
   `PreUpdate` yourself.
 - Each session has a reliable and an unreliable data channel: `send` and `recv` use the reliable
   one, `send_unreliable` and `recv_unreliable` the other.
+- `disconnect` still delivers what was sent before, over the next updates, and then tells the peer.
+  An app that exits should first update until `is_closing` returns false.
 - `NetherServer` answers LAN discovery with the data from `set_server_data`, and
   `NetherClient::discovered` lists the servers that answered.
 - All sessions of a server share one UDP socket, which is only read in `update`. What arrives in
