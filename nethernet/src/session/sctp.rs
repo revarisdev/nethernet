@@ -4,7 +4,7 @@ use crate::session::dtls::ResolvedRole;
 use bytes::Bytes;
 pub use rtc::sctp::{
     Association, AssociationHandle, ClientConfig, DatagramEvent, Endpoint, EndpointConfig, Event,
-    Payload, ServerConfig, TransportConfig,
+    Payload, ServerConfig, TimerConfig, TransportConfig,
 };
 use rtc::shared::TransportProtocol;
 use std::collections::VecDeque;
@@ -32,9 +32,15 @@ impl SctpLayer {
         max_message_size: u32,
         now: Instant,
     ) -> Result<SctpLayer, ProtocolError> {
+        // Past its limit rtc-sctp silently stops retransmitting; a dead peer is for ICE to report.
+        let timers = TimerConfig {
+            max_t3_rtx_retrans: usize::MAX,
+            ..TimerConfig::default()
+        };
         let transport = TransportConfig::default()
             .with_sctp_port(SCTP_PORT)
-            .with_max_message_size(max_message_size);
+            .with_max_message_size(max_message_size)
+            .with_timer_config(timers);
 
         let mut endpoint = Endpoint::new(
             local_addr,

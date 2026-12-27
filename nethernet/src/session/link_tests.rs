@@ -470,3 +470,26 @@ fn a_forged_close_notify_does_not_end_the_session() {
     assert_eq!(link.peer(Side::Answerer).messages.len(), 1);
     assert!(link.peers.iter().all(|peer| peer.failed.is_empty()));
 }
+
+/// Retransmissions run 1, 3, 7, 15, 31, 63 and 123 seconds after the loss.
+#[test]
+fn a_message_is_retransmitted_until_it_arrives() {
+    let mut link = Link::connected();
+    link.run_for(Duration::from_secs(1));
+    link.script = Box::new(|_, kind| match kind {
+        Kind::Record(_) => Fate::Drop,
+        _ => Fate::Deliver,
+    });
+    link.send(Side::Answerer, Channel::Reliable, b"persistent");
+    link.run_for(Duration::from_secs(70));
+    link.script = Box::new(|_, _| Fate::Deliver);
+    link.run_for(Duration::from_secs(60));
+
+    let offerer = link.peer(Side::Offerer);
+    assert!(offerer.failed.is_empty());
+    assert_eq!(
+        offerer.messages,
+        [(Channel::Reliable, b"persistent".to_vec())]
+    );
+    assert_eq!(link.peer(Side::Answerer).session.buffered_amount(), 0);
+}
