@@ -11,6 +11,13 @@ use tokio::task::JoinHandle;
 
 const ROUTE_CHANNEL_CAPACITY: usize = 1024;
 
+/// Addresses one session may receive from besides the one it sends to; enough for a peer with a
+/// few interfaces, each with an IPv4 and an IPv6 address.
+const MAX_CHECKED_ADDRS: usize = 8;
+
+/// Sessions that may share one address, as each of them has to look at every packet from there.
+const MAX_SESSIONS_PER_ADDR: usize = 4;
+
 type Datagram = (Box<[u8]>, SocketAddr);
 
 pub(crate) struct SharedSocket {
@@ -70,6 +77,7 @@ impl SharedSocket {
             id,
             local_ufrag,
             remote_addr: None,
+            checked: Vec::new(),
             shared: self.clone(),
             packets: rx,
         }
@@ -106,6 +114,7 @@ pub(crate) struct SharedRoute {
     id: u64,
     local_ufrag: String,
     remote_addr: Option<SocketAddr>,
+    checked: Vec<SocketAddr>,
     shared: Arc<SharedSocket>,
     packets: mpsc::Receiver<Datagram>,
 }
@@ -126,6 +135,20 @@ impl SharedRoute {
     pub(crate) fn claim(&mut self, addr: SocketAddr) {
         if self.remote_addr.is_none() && lock(&self.shared.state).router.claim_addr(addr, self.id) {
             self.remote_addr = Some(addr);
+        }
+    }
+
+    /// Also routes everything from `addr` to this session, whose agent has accepted a connectivity
+    /// check from there. A peer with several interfaces checks each of them and may send from
+    /// another one than the pair selected here, and one that starts over on its socket needs the
+    /// address before its former session has ended.
+    pub(crate) fn add_checked(&mut self, addr: SocketAddr) {
+        let addr = canonical(addr);
+        if self.checked.len() < MAX_CHECKED_ADDRS
+            && !self.checked.contains(&addr)
+            && lock(&self.shared.state).router.add_checked(addr, self.id)
+        {
+            self.checked.push(addr);
         }
     }
 }
@@ -152,6 +175,9 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 #[derive(Default)]
 struct Router {
     by_addr: HashMap<SocketAddr, u64>,
+    /// Shared with the owner in `by_addr`: a check shows who sent it, not that the address is
+    /// theirs. DTLS discards what is meant for another session.
+    checked: HashMap<SocketAddr, HashSet<u64>>,
     provisional: HashMap<SocketAddr, HashSet<u64>>,
     by_ufrag: HashMap<String, u64>,
 }
@@ -159,21 +185,25 @@ struct Router {
 impl Router {
     fn route(&self, from: SocketAddr, datagram: &[u8]) -> Vec<u64> {
         let from = canonical(from);
-        if let Some(id) = self.by_addr.get(&from) {
-            return vec![*id];
-        }
-        if !stun::is_stun(datagram) {
-            return Vec::new();
-        }
-        if let Some(ufrag) = stun::local_ufrag(datagram)
+        let is_stun = stun::is_stun(datagram);
+        if is_stun
+            && let Some(ufrag) = stun::local_ufrag(datagram)
             && let Some(id) = self.by_ufrag.get(&ufrag)
         {
             return vec![*id];
         }
-        self.provisional
-            .get(&from)
-            .map(|ids| ids.iter().copied().collect())
-            .unwrap_or_default()
+        let mut ids = Vec::new();
+        if let Some(id) = self.by_addr.get(&from) {
+            ids.push(*id);
+        } else if is_stun {
+            ids.extend(self.provisional.get(&from).into_iter().flatten());
+        }
+        for id in self.checked.get(&from).into_iter().flatten() {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        ids
     }
 
     fn register_ufrag(&mut self, ufrag: String, id: u64) {
@@ -183,6 +213,15 @@ impl Router {
     /// Whether `id` owns `addr` afterwards; the first session to claim an address keeps it.
     fn claim_addr(&mut self, addr: SocketAddr, id: u64) -> bool {
         *self.by_addr.entry(canonical(addr)).or_insert(id) == id
+    }
+
+    /// Whether `addr` leads to `id` afterwards; only so many sessions can share one.
+    fn add_checked(&mut self, addr: SocketAddr, id: u64) -> bool {
+        let ids = self.checked.entry(canonical(addr)).or_default();
+        if ids.len() < MAX_SESSIONS_PER_ADDR {
+            ids.insert(id);
+        }
+        ids.contains(&id)
     }
 
     fn note_sent(&mut self, addr: SocketAddr, id: u64) {
@@ -201,17 +240,25 @@ impl Router {
         {
             self.by_addr.remove(&addr);
         }
-        self.provisional.retain(|_, ids| {
-            ids.remove(&id);
-            !ids.is_empty()
-        });
+        for by_addr in [&mut self.checked, &mut self.provisional] {
+            by_addr.retain(|_, ids| {
+                ids.remove(&id);
+                !ids.is_empty()
+            });
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::addr::Addr;
+    use crate::session::{Session, SessionSocket};
+    use nethernet::connection::{Connection, ConnectionInput, IceMode};
+    use nethernet::sans::Sans;
+    use nethernet::session::{Session as SansSession, SessionOutput};
     use std::net::Ipv4Addr;
+    use std::time::{Duration, Instant};
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
@@ -305,10 +352,43 @@ mod tests {
     }
 
     #[test]
+    fn a_checked_address_is_shared_with_the_session_that_claimed_it() {
+        let mut router = Router::default();
+        router.register_ufrag("late".into(), 2);
+        assert!(router.claim_addr(addr(1), 1));
+        assert_eq!(
+            router.route(addr(1), &binding_request("late:peer")),
+            vec![2]
+        );
+        assert_eq!(router.route(addr(1), b"dtls"), vec![1]);
+
+        assert!(router.add_checked(addr(1), 1));
+        assert!(router.add_checked(addr(1), 2));
+        assert_eq!(router.route(addr(1), b"dtls"), vec![1, 2]);
+        assert_eq!(router.route(addr(1), &stun(0x0101, None)), vec![1, 2]);
+
+        router.release(1, "", Some(addr(1)));
+        assert_eq!(router.route(addr(1), b"dtls"), vec![2]);
+        router.release(2, "late", None);
+        assert!(router.checked.is_empty());
+    }
+
+    #[test]
+    fn a_limited_number_of_sessions_share_an_address() {
+        let mut router = Router::default();
+        let sharing: Vec<u64> = (0..100)
+            .filter(|id| router.add_checked(addr(1), *id))
+            .collect();
+        assert_eq!(sharing, [0, 1, 2, 3]);
+        assert_eq!(router.route(addr(1), b"dtls").len(), MAX_SESSIONS_PER_ADDR);
+    }
+
+    #[test]
     fn a_released_session_receives_nothing() {
         let mut router = Router::default();
         router.register_ufrag("ufrag".into(), 4);
         router.claim_addr(addr(1), 4);
+        router.add_checked(addr(3), 4);
         router.note_sent(addr(2), 4);
 
         router.release(4, "ufrag", Some(addr(1)));
@@ -319,6 +399,7 @@ mod tests {
                 .is_empty()
         );
         assert!(router.route(addr(2), &binding_request("x:y")).is_empty());
+        assert!(router.route(addr(3), b"dtls").is_empty());
     }
 
     #[tokio::test]
@@ -340,5 +421,80 @@ mod tests {
 
         assert_eq!(shared.advertised_addr(), bound);
         assert_eq!(shared.advertised_ips(), [bound.ip()]);
+    }
+
+    #[tokio::test]
+    async fn only_an_accepted_binding_request_makes_an_address_a_checked_one() {
+        let now = Instant::now();
+        let shared = Arc::new(SharedSocket::bind(addr(0), None).await.unwrap());
+        let (session, description) = SansSession::new(addr(9), true, now).unwrap();
+        let (mut client, offer) =
+            Connection::connect(session, description, 1, "peer".into(), IceMode::Full);
+        let (remote, candidates) = Connection::parse_offer(&offer[0]).unwrap();
+        let (session, description) =
+            SansSession::new(shared.advertised_addr(), false, now).unwrap();
+        let ufrag = description.ice.ufrag.clone();
+        let (server, answer) = Connection::accept(
+            session,
+            description,
+            &offer[0],
+            remote,
+            candidates,
+            IceMode::Full,
+            now,
+        )
+        .unwrap();
+        client
+            .handle(ConnectionInput::Signal(answer[0].clone(), now))
+            .unwrap();
+        client.handle(ConnectionInput::Timeout(now)).unwrap();
+        let check = std::iter::from_fn(|| client.poll())
+            .find_map(|output| match output {
+                SessionOutput::Send(data, _) => Some(data),
+                _ => None,
+            })
+            .expect("the client checks the server");
+        let mut forged = check.clone();
+        let priority = [0x00, 0x24, 0x00, 0x04];
+        let at = check.windows(4).position(|w| w == priority).unwrap();
+        forged[at + 4] ^= 1;
+        let mut indication = check.clone();
+        indication[1] |= 0x10;
+        let _session = Session::spawn(
+            SessionSocket::Shared(shared.route(ufrag)),
+            server,
+            Addr::default(),
+            Addr::default(),
+        );
+
+        let mut from = Vec::new();
+        for datagram in [&forged, &indication, &check] {
+            let socket = UdpSocket::bind(addr(0)).await.unwrap();
+            socket
+                .send_to(datagram, shared.advertised_addr())
+                .await
+                .unwrap();
+            from.push(socket.local_addr().unwrap());
+        }
+
+        let checked = || lock(&shared.state).router.checked.clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !checked().contains_key(&from[2]) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the check should be accepted");
+        assert_eq!(checked().len(), 1, "{from:?} {:?}", checked());
+    }
+
+    #[tokio::test]
+    async fn a_session_is_given_only_a_few_checked_addresses() {
+        let shared = Arc::new(SharedSocket::bind(addr(0), None).await.unwrap());
+        let mut route = shared.route("ufrag".into());
+        for port in 1..100 {
+            route.add_checked(addr(port));
+        }
+        assert_eq!(lock(&shared.state).router.checked.len(), MAX_CHECKED_ADDRS);
     }
 }

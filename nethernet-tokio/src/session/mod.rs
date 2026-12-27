@@ -14,6 +14,7 @@ use nethernet::identity::PlayerInfo;
 use nethernet::sans::Sans;
 pub use nethernet::session::Channel;
 use nethernet::session::{SessionEvent, SessionOutput};
+use nethernet::util::stun;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -69,6 +70,12 @@ impl SessionSocket {
     fn claim(&mut self, addr: SocketAddr) {
         if let Self::Shared(route) = self {
             route.claim(addr);
+        }
+    }
+
+    fn add_checked(&mut self, addr: SocketAddr) {
+        if let Self::Shared(route) = self {
+            route.add_checked(addr);
         }
     }
 }
@@ -263,6 +270,11 @@ impl Session {
     }
 }
 
+/// The agent accepts these only with the credentials of its session, unlike indications.
+fn is_binding_request(datagram: &[u8]) -> bool {
+    stun::is_stun(datagram) && datagram.starts_with(&[0x00, 0x01])
+}
+
 /// The task that owns the connection of one session.
 struct Driver {
     socket: SessionSocket,
@@ -337,9 +349,12 @@ impl Driver {
     fn handle_received(&mut self, received: io::Result<(Box<[u8]>, SocketAddr)>) {
         match received {
             Ok((data, from)) => {
+                let is_check = is_binding_request(&data);
                 let input = ConnectionInput::Packet(data, from, Instant::now());
-                if let Err(e) = self.connection.handle(input) {
-                    tracing::debug!("packet handling error: {e}");
+                match self.connection.handle(input) {
+                    Ok(()) if is_check => self.socket.add_checked(from),
+                    Ok(()) => {}
+                    Err(e) => tracing::debug!("packet handling error: {e}"),
                 }
             }
             Err(e) => tracing::debug!("recv error: {e}"),
