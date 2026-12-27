@@ -199,6 +199,25 @@ impl Session {
         self.sctp.as_ref().and_then(|s| s.rtt())
     }
 
+    /// Bytes sent on either channel that the peer has not acknowledged, those still queued here
+    /// included. The channels share one queue, so a backlog in one delays the other.
+    ///
+    /// Counts the one-byte header of each segment and the messages that open the channels.
+    /// Returns 0 before the channels open and after the session has ended.
+    pub fn buffered_amount(&mut self) -> usize {
+        if self.channels.failed_emitted {
+            return 0;
+        }
+        let Some(assoc) = self.sctp.as_mut().and_then(|s| s.association_mut()) else {
+            return 0;
+        };
+        [Channel::Reliable, Channel::Unreliable]
+            .into_iter()
+            .filter_map(|channel| self.channels.stream_id(channel))
+            .filter_map(|id| assoc.stream(id).ok()?.buffered_amount().ok())
+            .sum()
+    }
+
     fn set_remote_description(
         &mut self,
         remote: &Description,

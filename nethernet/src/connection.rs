@@ -185,6 +185,11 @@ impl Connection {
         self.session.rtt()
     }
 
+    /// See [`Session::buffered_amount`].
+    pub fn buffered_amount(&mut self) -> usize {
+        self.session.buffered_amount()
+    }
+
     pub fn connection_id(&self) -> u64 {
         self.connection_id
     }

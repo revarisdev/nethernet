@@ -108,8 +108,8 @@ impl Link {
         &mut self.peers[side as usize]
     }
 
-    fn send(&mut self, from: Side, channel: Channel, data: &'static [u8]) {
-        let input = SessionInput::Send(channel, Bytes::from_static(data), self.now);
+    fn send(&mut self, from: Side, channel: Channel, data: &[u8]) {
+        let input = SessionInput::Send(channel, Bytes::copy_from_slice(data), self.now);
         self.peer(from).session.handle(input).unwrap();
         self.wake(from);
     }
@@ -282,4 +282,63 @@ fn streams_that_never_open_a_channel_are_bounded_and_then_forgotten() {
         link.peer(Side::Answerer).messages,
         [(Channel::Reliable, b"still open".to_vec())]
     );
+}
+
+#[test]
+fn buffered_amount_counts_exactly_what_is_not_acknowledged() {
+    let mut link = Link::connected();
+    link.run_for(Duration::from_secs(1));
+    let sender = Side::Answerer;
+    assert_eq!(link.peer(sender).session.buffered_amount(), 0);
+
+    let lost = link.peer(sender).records + 2;
+    link.script = Box::new(move |from, kind| match (from, kind) {
+        (Side::Answerer, Kind::Record(n)) if n == lost => Fate::Drop,
+        _ => Fate::Deliver,
+    });
+    link.send(sender, Channel::Reliable, &[1; 100]);
+    link.send(sender, Channel::Reliable, &[2; 200]);
+    link.send(sender, Channel::Unreliable, &[3; 300]);
+    link.send(sender, Channel::Reliable, &[4; 400]);
+    assert_eq!(link.peer(sender).session.buffered_amount(), 1004);
+
+    link.run_for(Duration::from_millis(500));
+    assert_eq!(link.peer(sender).session.buffered_amount(), 201);
+
+    link.run_for(Duration::from_secs(2));
+    assert_eq!(link.peer(sender).session.buffered_amount(), 0);
+    assert_eq!(link.peer(sender.other()).messages.len(), 4);
+}
+
+#[test]
+fn nothing_counts_as_buffered_once_the_session_has_failed() {
+    let mut link = Link::connected();
+    link.script = Box::new(|_, _| Fate::Drop);
+    link.send(Side::Answerer, Channel::Reliable, b"never acknowledged");
+    link.run_until(Duration::from_secs(60), |link| {
+        link.peers.iter().all(|peer| !peer.failed.is_empty())
+    });
+    assert_eq!(link.peer(Side::Answerer).session.buffered_amount(), 0);
+}
+
+#[test]
+fn buffered_amount_includes_what_the_congestion_window_holds_back() {
+    let mut link = Link::connected();
+    link.run_for(Duration::from_secs(1));
+    link.send(Side::Answerer, Channel::Reliable, &[7; 1_000_000]);
+    let mut previous = link.peer(Side::Answerer).session.buffered_amount();
+    assert_eq!(previous, 1_000_100);
+
+    let mut steps = 0;
+    while previous > 0 {
+        link.run_for(ONE_WAY);
+        let amount = link.peer(Side::Answerer).session.buffered_amount();
+        assert!(amount <= previous);
+        previous = amount;
+        steps += 1;
+        assert!(steps < 1000);
+    }
+    assert!(steps > 4);
+    let received = &link.peer(Side::Offerer).messages;
+    assert_eq!(received, &[(Channel::Reliable, vec![7; 1_000_000])]);
 }
