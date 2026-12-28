@@ -88,6 +88,7 @@ pub struct Session {
     remote_addr: Addr,
     command_tx: mpsc::UnboundedSender<Command>,
     close_token: CancellationToken,
+    finished: CancellationToken,
     _guard: Arc<CloseGuard>,
 }
 
@@ -131,6 +132,7 @@ impl Session {
         let (unreliable_tx, unreliable_rx) = mpsc::channel(PACKET_CHANNEL_CAPACITY);
         let (ready_tx, ready_rx) = oneshot::channel();
         let close_token = CancellationToken::new();
+        let finished = CancellationToken::new();
 
         let driver = Driver {
             socket,
@@ -146,7 +148,11 @@ impl Session {
             player: None,
             host: None,
         };
-        tokio::spawn(driver.run(command_rx));
+        let on_end = finished.clone().drop_guard();
+        tokio::spawn(async move {
+            let _on_end = on_end;
+            driver.run(command_rx).await;
+        });
 
         let guard = Arc::new(CloseGuard(close_token.clone()));
 
@@ -155,6 +161,7 @@ impl Session {
             remote_addr: remote,
             command_tx,
             close_token,
+            finished,
             _guard: guard.clone(),
         };
 
@@ -204,7 +211,9 @@ impl Session {
     ///
     /// Nothing more is received or accepted for sending. What was accepted before is still
     /// delivered in the background, for at most 10 seconds and only while the runtime runs; then
-    /// the peer is told that the session ended.
+    /// the peer is told that the session ended. The UDP port of the session, or of its server, may
+    /// be in use until then. A program that exits or binds that port again should wait for
+    /// [`Session::finished`] first.
     pub async fn close(&self) -> Result<()> {
         self.close_token.cancel();
         Ok(())
@@ -267,6 +276,12 @@ impl Session {
 
     pub async fn is_closed(&self) -> bool {
         self.close_token.is_cancelled()
+    }
+
+    /// Resolves once a closed session has delivered what it could and told the peer, at most about
+    /// 10 seconds after the close.
+    pub async fn finished(&self) {
+        self.finished.cancelled().await
     }
 }
 

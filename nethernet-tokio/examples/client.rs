@@ -87,6 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("👋 Closing connection...");
     stream.close().await?;
+    stream.session().finished().await;
     tracing::info!("✅ Connection closed");
 
     Ok(())

@@ -73,6 +73,11 @@ async fn socket() -> (Arc<UdpSocket>, SocketAddr) {
 }
 
 async fn connected() -> (End, End, Relay) {
+    connected_on(&tokio::runtime::Handle::current()).await
+}
+
+/// Runs the first session on `runtime`.
+async fn connected_on(runtime: &tokio::runtime::Handle) -> (End, End, Relay) {
     let (offerer_socket, offerer_addr) = socket().await;
     let (answerer_socket, answerer_addr) = socket().await;
     let (offerer_seen, offerer_public) = socket().await;
@@ -106,7 +111,12 @@ async fn connected() -> (End, End, Relay) {
     }
 
     let mut ends = Vec::new();
-    for (socket, connection) in [(offerer_socket, offerer), (answerer_socket, answerer)] {
+    let current = tokio::runtime::Handle::current();
+    for (socket, connection, runtime) in [
+        (offerer_socket, offerer, runtime),
+        (answerer_socket, answerer, &current),
+    ] {
+        let _on = runtime.enter();
         let weak = Arc::downgrade(&socket);
         let (session, reliable, unreliable, ready) = Session::spawn(
             SessionSocket::Owned(socket),
@@ -264,4 +274,29 @@ async fn a_session_keeps_answering_after_its_reliable_receiver_is_dropped() {
     timeout(Duration::from_secs(5), sender.task_ended())
         .await
         .expect("everything should be acknowledged soon");
+}
+
+#[test]
+fn a_program_that_waits_for_the_end_of_its_session_has_told_the_peer() {
+    let runtime = || tokio::runtime::Runtime::new().unwrap();
+    let (peers, leaving) = (runtime(), runtime());
+    let (closing, mut peer, _relay) = peers.block_on(connected_on(leaving.handle()));
+
+    leaving.block_on(async {
+        closing.session.send(Bytes::from("bye")).await.unwrap();
+        assert!(
+            timeout(LATENCY, closing.session.finished()).await.is_err(),
+            "finished before it was closed"
+        );
+        closing.session.close().await.unwrap();
+        timeout(Duration::from_secs(5), closing.session.finished())
+            .await
+            .expect("the session should end");
+    });
+    drop(leaving);
+
+    let received = peers
+        .block_on(async { timeout(Duration::from_secs(1), peer.receive_all()).await })
+        .expect("the peer should have been told");
+    assert_eq!(received, [Bytes::from("bye")]);
 }
