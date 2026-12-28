@@ -3,6 +3,7 @@ use crate::error::{NetherError, Result};
 use nethernet::identity::ServerIdentity;
 use std::path::Path;
 use std::time::SystemTime;
+use tokio::io::AsyncWriteExt;
 
 /// Loads the PEM at the path or, when absent, generates one and saves it with mode 0600 on Unix.
 pub async fn from_pem_or_create(
@@ -54,7 +55,9 @@ async fn write(path: &Path, pem: &str) -> Result<()> {
         .open(path)
         .await?;
 
-    tokio::io::AsyncWriteExt::write_all(&mut file, pem.as_bytes()).await?;
+    file.write_all(pem.as_bytes()).await?;
+    // Tokio writes in the background, and dropping the file does not wait for it.
+    file.flush().await?;
     Ok(())
 }
 
@@ -73,7 +76,9 @@ async fn write(path: &Path, pem: &str) -> Result<()> {
         .open(path)
         .await?;
 
-    tokio::io::AsyncWriteExt::write_all(&mut file, pem.as_bytes()).await?;
+    file.write_all(pem.as_bytes()).await?;
+    // Tokio writes in the background, and dropping the file does not wait for it.
+    file.flush().await?;
     Ok(())
 }
 
