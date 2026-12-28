@@ -352,6 +352,28 @@ fn buffered_amount_includes_what_the_congestion_window_holds_back() {
     assert_eq!(received, &[(Channel::Reliable, vec![7; 1_000_000])]);
 }
 
+/// A driver that sleeps on the last `Wait` would otherwise acknowledge up to two seconds late.
+#[test]
+fn a_packet_that_starts_an_earlier_timer_shortens_the_wait() {
+    let mut link = Link::connected();
+    link.run_for(Duration::from_secs(1));
+    link.send(Side::Offerer, Channel::Reliable, b"acknowledge this");
+    let now = link.now;
+    let (.., data) = link.in_flight.pop().unwrap();
+    assert_eq!(data[0], 23);
+
+    let answerer = &mut link.peer(Side::Answerer).session;
+    let packet = SessionInput::Packet(data.into(), Side::Offerer.addr(), now);
+    answerer.handle(packet).unwrap();
+    let waits: Vec<_> = std::iter::from_fn(|| answerer.poll())
+        .filter_map(|output| match output {
+            SessionOutput::Wait(wait) => Some(wait),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(waits, [Duration::from_millis(200)]);
+}
+
 #[test]
 fn either_goodbye_alone_ends_the_peer_at_once() {
     for closer in [Side::Offerer, Side::Answerer] {

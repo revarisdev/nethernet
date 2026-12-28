@@ -117,6 +117,8 @@ pub struct Session {
     output: VecDeque<SessionOutput>,
     establish_within: Duration,
     establish_started: Option<Instant>,
+    /// When the last `Wait` ends.
+    wait_until: Option<Instant>,
     closed: bool,
 }
 
@@ -171,6 +173,7 @@ impl Session {
             output: VecDeque::new(),
             establish_within: DEFAULT_ESTABLISH_DEADLINE,
             establish_started: None,
+            wait_until: None,
             closed: false,
         };
 
@@ -395,9 +398,19 @@ impl Session {
     }
 
     fn push_wait(&mut self, now: Instant) {
-        if let Some(deadline) = self.poll_timeout() {
+        self.wait_until = self.poll_timeout();
+        if let Some(deadline) = self.wait_until {
             self.output
                 .push_back(SessionOutput::Wait(deadline.saturating_duration_since(now)));
+        }
+    }
+
+    /// Corrects the last `Wait` if a timer started since then runs out before it.
+    fn shorten_wait(&mut self, now: Instant) {
+        if let Some(deadline) = self.poll_timeout()
+            && self.wait_until.is_none_or(|until| deadline < until)
+        {
+            self.push_wait(now);
         }
     }
 
@@ -553,19 +566,25 @@ impl Sans for Session {
             };
         }
         match msg {
-            SessionInput::Packet(data, from, now) => self.handle_packet(&data, from, now),
+            SessionInput::Packet(data, from, now) => {
+                self.handle_packet(&data, from, now)?;
+                self.shorten_wait(now);
+            }
             SessionInput::RemoteDescription(remote, candidates, now) => {
-                self.set_remote_description(&remote, candidates, now)
+                self.set_remote_description(&remote, candidates, now)?;
             }
             SessionInput::RemoteCandidate(candidate, now) => {
-                self.add_remote_candidate(candidate, now)
+                self.add_remote_candidate(candidate, now)?;
+                self.shorten_wait(now);
             }
             SessionInput::Send(channel, data, now) => {
                 self.send(channel, data, now)?;
-                self.pump(now)
+                self.pump(now)?;
+                self.shorten_wait(now);
             }
-            SessionInput::Timeout(now) => self.handle_timeout(now),
+            SessionInput::Timeout(now) => self.handle_timeout(now)?,
         }
+        Ok(())
     }
 
     fn poll(&mut self) -> Option<SessionOutput> {
