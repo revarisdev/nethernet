@@ -231,10 +231,14 @@ impl NetherClient {
         }
     }
 
+    /// Submit a message on the reliable channel; success is local submission,
+    /// not acknowledgment or delivery by the peer.
     pub fn send(&mut self, data: &[u8]) -> Result<(), nethernet::error::ProtocolError> {
         self.send_on(Channel::Reliable, data)
     }
 
+    /// Submit a message on the unreliable channel; success is local submission,
+    /// not acknowledgment or delivery by the peer.
     pub fn send_unreliable(&mut self, data: &[u8]) -> Result<(), nethernet::error::ProtocolError> {
         self.send_on(Channel::Unreliable, data)
     }
@@ -249,8 +253,7 @@ impl NetherClient {
                 "not connected".to_string(),
             ));
         }
-        self.pool.send((), channel, data.into());
-        Ok(())
+        self.pool.send((), channel, data.into())
     }
 
     /// Bytes sent that the server has not acknowledged yet, those still queued here included; 0
@@ -348,7 +351,14 @@ impl NetherClient {
     }
 
     fn handle_signal(&mut self, signal: Signal, now: Instant) {
-        if signal.signal_type == SignalType::Offer || !self.connected {
+        // A previous negotiation may still have signaling datagrams in flight.
+        // Only the session that is currently negotiating (or connected) can
+        // advance this client's state machine.
+        if signal.signal_type == SignalType::Offer
+            || !self.connected
+            || self.pool.connection_id(&()) != Some(signal.connection_id)
+            || signal.network_id != self.target.to_string()
+        {
             return;
         }
         if signal.signal_type == SignalType::Answer
@@ -378,5 +388,60 @@ impl NetherClient {
             self.connecting_deadline = Some(now + self.timeouts.establish());
         }
         self.pool.signal((), &signal);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local_client() -> NetherClient {
+        NetherClient::new(5678, |config| config.broadcast_address = None).unwrap()
+    }
+
+    #[test]
+    fn send_reports_rejection_before_the_channels_open() {
+        let mut client = local_client();
+        assert!(client.send(b"message").is_err());
+        client.connect(1234).unwrap();
+        assert!(!client.is_connected());
+        assert!(client.send(b"message").is_err());
+        assert!(client.send_unreliable(b"message").is_err());
+        assert_eq!(client.buffered_amount(), 0);
+    }
+
+    #[test]
+    fn a_delayed_answer_does_not_change_the_active_attempt() {
+        let mut client = local_client();
+        client.connect(1234).unwrap();
+        let first = client.pool.connection_id(&()).unwrap();
+
+        // The peer has generated an ordinary answer to the first offer,
+        // which will only be delivered after the next attempt starts.
+        let now = Instant::now();
+        let (session, description) =
+            Session::new(SocketAddr::from(([127, 0, 0, 1], 43210)), false, now).unwrap();
+        let answer_data = description.encode_full(session.local_candidates());
+        client.begin_attempt().unwrap();
+        let current = client.pool.connection_id(&()).unwrap();
+        assert_ne!(first, current);
+        let deadline = client.connecting_deadline;
+        let attempts_left = client.attempts_left;
+
+        client.handle_signal(
+            Signal::answer(first, answer_data.clone(), "1234".into()),
+            now,
+        );
+        assert!(!client.answered);
+        assert_eq!(client.connecting_deadline, deadline);
+        assert_eq!(client.attempts_left, attempts_left);
+
+        // The matching answer still advances the current negotiation.
+        client.handle_signal(Signal::answer(current, answer_data, "1234".into()), now);
+        assert!(client.answered);
+        assert_eq!(
+            client.connecting_deadline,
+            Some(now + client.timeouts.establish())
+        );
     }
 }

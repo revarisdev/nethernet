@@ -1,5 +1,6 @@
 use bevy_platform::cell::SyncCell;
 use nethernet::connection::{Connection, ConnectionInput};
+use nethernet::error::ProtocolError;
 use nethernet::protocol::Signal;
 use nethernet::sans::Sans;
 use nethernet::session::{Channel, SessionEvent, SessionOutput};
@@ -187,13 +188,21 @@ where
         }
     }
 
-    pub(crate) fn send(&mut self, id: K, channel: Channel, data: Box<[u8]>) {
-        if let Some(entry) = self.open_mut(&id) {
-            let input = ConnectionInput::Send(channel, data.into(), Instant::now());
-            if let Err(e) = entry.connection.get().handle(input) {
-                tracing::debug!("send error: {e}");
-            }
-        }
+    pub(crate) fn send(
+        &mut self,
+        id: K,
+        channel: Channel,
+        data: Box<[u8]>,
+    ) -> Result<(), ProtocolError> {
+        let entry = self
+            .open_mut(&id)
+            .ok_or_else(|| ProtocolError::Other("unknown session".to_string()))?;
+        let input = ConnectionInput::Send(channel, data.into(), Instant::now());
+        entry.connection.get().handle(input)
+    }
+
+    pub(crate) fn connection_id(&mut self, id: &K) -> Option<u64> {
+        Some(self.open_mut(id)?.connection.get().connection_id())
     }
 
     pub(crate) fn buffered_amount(&mut self, id: &K) -> Option<usize> {
@@ -702,7 +711,7 @@ mod pool_tests {
         }
 
         fn send(&mut self, id: u32, data: &[u8]) {
-            self.pool.send(id, Channel::Reliable, data.into());
+            self.pool.send(id, Channel::Reliable, data.into()).unwrap();
         }
     }
 
@@ -839,6 +848,30 @@ mod pool_tests {
         std::thread::sleep(Duration::from_millis(20));
         server.drive();
         assert!(is_empty(&server) && server.failed.is_empty());
+    }
+
+    #[test]
+    fn send_rejects_unknown_and_not_yet_ready_sessions() {
+        let (mut client, mut server) = (Side::new(), Side::new());
+        assert!(
+            server
+                .pool
+                .send(0, Channel::Reliable, (&b"message"[..]).into())
+                .is_err()
+        );
+        dial(&mut client, 0, &mut server, 0);
+        assert!(
+            server
+                .pool
+                .send(0, Channel::Reliable, (&b"message"[..]).into())
+                .is_err()
+        );
+        assert!(
+            server
+                .pool
+                .send(0, Channel::Unreliable, (&b"message"[..]).into())
+                .is_err()
+        );
     }
 
     #[test]

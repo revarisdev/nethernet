@@ -182,7 +182,22 @@ impl LanSignaler {
                 };
 
                 self.pending.retain(|pending| {
-                    pending.target != sender || pending.signal.connection_id != signal.connection_id
+                    if pending.target != sender
+                        || pending.signal.connection_id != signal.connection_id
+                    {
+                        return true;
+                    }
+
+                    // A matching Answer concludes the Offer phase; a matching
+                    // Error terminates negotiation. Candidate and duplicate
+                    // Offer messages do not acknowledge our Answer. There is
+                    // no explicit acknowledgment of an Answer or Candidate,
+                    // so keep their bounded retransmission schedules.
+                    match signal.signal_type {
+                        SignalType::Answer => pending.signal.signal_type != SignalType::Offer,
+                        SignalType::Error => false,
+                        SignalType::Offer | SignalType::Candidate => true,
+                    }
                 });
 
                 self.output.push_back(LanSignalerOutput::Signal(signal));
@@ -607,6 +622,46 @@ mod tests {
         assert_eq!(datagrams(&mut client).len(), 1);
 
         assert_eq!(resent_by(&mut client, now + Duration::from_millis(500)), 1);
+    }
+
+    #[test]
+    fn candidates_and_repeated_offers_do_not_acknowledge_an_answer() {
+        let now = Instant::now();
+        let mut signaler = client_knowing_the_server(now);
+        let answer = Signal::answer(42, "sdp".into(), SERVER.to_string());
+        signaler
+            .handle(LanSignalerInput::Signal(answer.clone(), now))
+            .unwrap();
+        assert_eq!(signaler.pending_signals(), 1);
+        assert_eq!(datagrams(&mut signaler).len(), 1);
+
+        for signal in [
+            Signal::candidate(42, "candidate".into(), CLIENT.to_string()),
+            Signal::offer(42, "sdp".into(), CLIENT.to_string()),
+        ] {
+            let packet = MessagePacket::new(CLIENT, signal.to_string());
+            let buf = encode(&Packets::Message(packet), SERVER).unwrap();
+            signaler
+                .handle(LanSignalerInput::Datagram(buf.into(), addr(7551), now))
+                .unwrap();
+            assert_eq!(signaler.pending_signals(), 1);
+        }
+
+        // Every retry must remain an Answer and the schedule must still end.
+        for step in 1..=3 {
+            let at = now + Duration::from_millis(500 * step);
+            signaler.handle(LanSignalerInput::Update(at)).unwrap();
+            let sent = datagrams(&mut signaler);
+            assert_eq!(sent.len(), 1);
+            let (packet, _) = decode(&sent[0].0).unwrap();
+            let Packets::Message(message) = packet else {
+                panic!("expected a signaling message");
+            };
+            assert_eq!(message.data, answer.to_string());
+        }
+
+        assert_eq!(resent_by(&mut signaler, now + Duration::from_secs(2)), 0);
+        assert_eq!(signaler.pending_signals(), 0);
     }
 
     #[test]

@@ -202,6 +202,8 @@ impl NetherServer {
         self.sessions.get(id)?.remote_addr
     }
 
+    /// Submit a message on the reliable channel; success is local submission,
+    /// not acknowledgment or delivery by the peer.
     pub fn send(
         &mut self,
         id: &NetherSessionId,
@@ -210,6 +212,8 @@ impl NetherServer {
         self.send_on(id, Channel::Reliable, data)
     }
 
+    /// Submit a message on the unreliable channel; success is local submission,
+    /// not acknowledgment or delivery by the peer.
     pub fn send_unreliable(
         &mut self,
         id: &NetherSessionId,
@@ -229,8 +233,7 @@ impl NetherServer {
                 "unknown session".to_string(),
             ));
         }
-        self.pool.send(id.clone(), channel, data.into());
-        Ok(())
+        self.pool.send(id.clone(), channel, data.into())
     }
 
     /// Bytes sent to this session that the peer has not acknowledged yet, those still queued here
